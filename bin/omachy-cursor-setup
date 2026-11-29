@@ -12,28 +12,68 @@ mkdir -p "$LOG_DIR"
 
 log() { printf '[omachy-cursor-setup] %s\n' "$*" >>"$LOG"; }
 
-# XSETTINGS is needed for the Steam fix. Never require sudo: use a system
-# binary if present, otherwise a user-local copy from the Arch mirror.
+# XSETTINGS is needed for the Steam fix. Never require sudo: prefer the
+# distro binary, otherwise fetch a user-local copy from Arch. The package is
+# accepted only with a valid Arch signature (or a pacman-published SHA256),
+# not merely because a mirror returned HTTP 200.
 mkdir -p "$HOME/.local/bin"
-if command -v xsettingsd >/dev/null 2>&1; then
-  system_xs="$(command -v xsettingsd)"
-  if [[ $system_xs != "$HOME/.local/bin/xsettingsd" && ! -e $HOME/.local/bin/xsettingsd ]]; then
-    ln -s "$system_xs" "$HOME/.local/bin/xsettingsd" 2>/dev/null || true
+LOCAL_XS="$HOME/.local/bin/xsettingsd"
+ORIGIN="$LOG_DIR/xsettingsd.origin"
+SYSTEM_XS="$(command -v xsettingsd 2>/dev/null || true)"
+
+if [[ -n $SYSTEM_XS && $SYSTEM_XS != "$LOCAL_XS" ]]; then
+  # Replace only a link/copy we created; never clobber a user-owned binary.
+  if [[ -L $LOCAL_XS || ! -e $LOCAL_XS || $(cat "$ORIGIN" 2>/dev/null) == system:* ]]; then
+    ln -sfn "$SYSTEM_XS" "$LOCAL_XS" 2>/dev/null || true
+    printf 'system:%s\n' "$SYSTEM_XS" >"$ORIGIN" 2>/dev/null || true
   fi
-elif [[ ! -x $HOME/.local/bin/xsettingsd ]]; then
-  version="$(LC_ALL=C pacman -Si xsettingsd 2>/dev/null | awk '/^Version/{print $3}')"
-  mirror="$(grep -m1 '^Server = ' /etc/pacman.d/mirrorlist 2>/dev/null | sed 's/^Server = //; s|\$repo|extra|; s|\$arch|x86_64|')"
-  if [[ -n $version && -n $mirror ]]; then
-    tmp="$(mktemp -d)"
-    if curl -fsSL --max-time 60 -o "$tmp/xsettingsd.pkg.tar.zst" \
-      "${mirror%/}/xsettingsd-${version}-x86_64.pkg.tar.zst"; then
-      (cd "$tmp" && (tar --zstd -xf xsettingsd.pkg.tar.zst 2>/dev/null || bsdtar -xf xsettingsd.pkg.tar.zst)) &&
-        install -m 755 "$tmp/usr/bin/xsettingsd" "$HOME/.local/bin/xsettingsd" || true
+elif [[ ! -x $LOCAL_XS ]]; then
+  if command -v pacman >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+    info="$(LC_ALL=C pacman -Si xsettingsd 2>/dev/null || true)"
+    version="$(awk '/^Version/{print $3; exit}' <<<"$info")"
+    sha="$(awk '/^SHA256 Sum/{print $3; exit}' <<<"$info")"
+    repo="$(awk '/^Repository/{print $3; exit}' <<<"$info")"
+    arch="$(uname -m)"
+    keyring=""
+    if command -v gpgv >/dev/null 2>&1; then
+      for candidate in /etc/pacman.d/gnupg/pubring.gpg /etc/pacman.d/gnupg/pubring.kbx; do
+        [[ -r $candidate ]] && { keyring="$candidate"; break; }
+      done
     fi
-    rm -rf "$tmp"
+    if [[ -n $version && ( -n $keyring || -n $sha ) ]]; then
+      if [[ $(cat "$ORIGIN" 2>/dev/null) != "arch-package:$version" ]]; then
+        package="xsettingsd-${version}-${arch}.pkg.tar.zst"
+        while IFS= read -r mirror; do
+          mirror="${mirror//\$repo/$repo}"
+          mirror="${mirror//\$arch/$arch}"
+          tmp="$(mktemp -d "$HOME/.local/bin/.xsettingsd.XXXXXX")"
+          verified=0
+          if curl -fsSL --max-time 60 -o "$tmp/$package" "${mirror%/}/$package"; then
+            if [[ -n $keyring ]] &&
+               curl -fsSL --max-time 30 -o "$tmp/$package.sig" "${mirror%/}/$package.sig" &&
+               gpgv --keyring "$keyring" "$tmp/$package.sig" "$tmp/$package" >/dev/null 2>&1; then
+              verified=1
+            elif [[ -n $sha ]] &&
+                 printf '%s  %s\n' "$sha" "$tmp/$package" | sha256sum -c - >/dev/null 2>&1; then
+              verified=1
+            fi
+          fi
+          if (( verified )) &&
+             (cd "$tmp" && (tar --zstd -xf "$package" 2>/dev/null || bsdtar -xf "$package")) &&
+             [[ -f $tmp/usr/bin/xsettingsd ]]; then
+            install -m 755 "$tmp/usr/bin/xsettingsd" "$tmp/xsettingsd" &&
+              mv -f "$tmp/xsettingsd" "$LOCAL_XS" &&
+              printf 'arch-package:%s\n' "$version" >"$ORIGIN" &&
+              log "installed verified xsettingsd $version"
+          fi
+          rm -rf "$tmp"
+          [[ -x $LOCAL_XS ]] && break
+        done < <(grep '^Server = ' /etc/pacman.d/mirrorlist 2>/dev/null | sed 's/^Server = //' | head -3)
+      fi
+    fi
   fi
 fi
-[[ -x $HOME/.local/bin/xsettingsd ]] || log "xsettingsd unavailable; Steam may keep a cached cursor"
+[[ -x $LOCAL_XS ]] || log "xsettingsd unavailable; Steam may keep a cached cursor"
 
 # Штатное удаление через `omarchy plugin remove` не запускает uninstall.sh.
 # User-systemd watcher следит за каталогом плагинов: когда его удалят, он

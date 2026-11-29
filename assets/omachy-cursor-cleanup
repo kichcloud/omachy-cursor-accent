@@ -15,6 +15,13 @@ if [[ ${1:-} != --force && -d $PLUGIN ]]; then
   exit 0
 fi
 
+# При --force убираем каталог сразу. В режиме watcher'а он уже удалён, и мы
+# больше никогда не трогаем этот путь: между событием и запуском сервиса
+# плагин могли переустановить.
+if [[ ${1:-} == --force ]]; then
+  rm -rf "$PLUGIN"
+fi
+
 say() { printf '[omachy-cursor-cleanup] %s\n' "$*"; }
 
 prev_theme=""
@@ -33,6 +40,13 @@ if [[ -f $STATE/state.json ]] && command -v jq >/dev/null 2>&1; then
   prev_x_size="$(value previous_xcursor_size)"
   prev_link="$(value previous_default_link)"
   prev_link_kind="$(value previous_default_link_kind)"
+fi
+
+# Плагин мог появиться снова, пока сервис ждал запуска. Это новая установка —
+# отменяем очистку целиком, чтобы не стереть её хук, Lua и состояние.
+if [[ ${1:-} != --force && -d $PLUGIN ]]; then
+  say "плагин установлен заново — отменяем очистку"
+  exit 0
 fi
 
 say "убираем хук, Lua-модуль и окружение"
@@ -92,12 +106,12 @@ elif [[ -n $prev_link && $prev_link != "$ICONS/default" ]]; then
   fi
 fi
 
-say "удаляем тему, состояние и файлы плагина"
+say "удаляем тему, состояние и кэш"
 rm -rf "$HOME_DIR/.local/share/icons/Bibata-Accent" \
        "$HOME_DIR/.local/share/icons/Bibata-Accent-A" \
        "$HOME_DIR/.local/share/icons/Bibata-Accent-B" \
        "$HOME_DIR/.local/share/icons/Bibata-Accent.old" \
-       "$STATE" "$HOME_DIR/.cache/omarchy-bibata-accent" "$PLUGIN"
+       "$STATE" "$HOME_DIR/.cache/omarchy-bibata-accent"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user disable --now omachy-cursor-cleanup.path >/dev/null 2>&1 || true

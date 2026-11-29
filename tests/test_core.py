@@ -387,6 +387,11 @@ class PinnedFixTests(unittest.TestCase):
         cleanup = (ROOT / "assets" / "omachy-cursor-cleanup").read_text(encoding="utf-8")
         self.assertIn("gsettings reset", cleanup)
         self.assertIn("sleep 1", cleanup)
+        # The downloader must verify Arch signatures, not just HTTP 200.
+        self.assertIn("gpgv", setup)
+        self.assertIn("pubring.gpg", setup)
+        # A plugin reinstalled while the watcher was queued must survive.
+        self.assertIn("установлен заново", cleanup)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("НЕ УДАЛЯТЬ", readme)
         self.assertIn("XSETTINGS_FIX_ID", readme)
