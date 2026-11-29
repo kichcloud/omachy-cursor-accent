@@ -35,6 +35,37 @@ elif [[ ! -x $HOME/.local/bin/xsettingsd ]]; then
 fi
 [[ -x $HOME/.local/bin/xsettingsd ]] || log "xsettingsd unavailable; Steam may keep a cached cursor"
 
+# Штатное удаление через `omarchy plugin remove` не запускает uninstall.sh.
+# User-systemd watcher следит за каталогом плагинов: когда его удалят, он
+# вызовет полную очистку из стабильного location (которого уже нет в плагине).
+STABLE="$HOME/.local/share/omachy-cursor-accent"
+SYSTEMD="$HOME/.config/systemd/user"
+mkdir -p "$STABLE" "$SYSTEMD"
+install -m 755 "$SRC/assets/omachy-cursor-cleanup" "$STABLE/cleanup.sh"
+cat >"$SYSTEMD/omachy-cursor-cleanup.path" <<'UNIT'
+[Unit]
+Description=Omachy Cursor Accent removal watcher
+
+[Path]
+PathChanged=%h/.config/omarchy/plugins
+Unit=omachy-cursor-cleanup.service
+
+[Install]
+WantedBy=default.target
+UNIT
+cat >"$SYSTEMD/omachy-cursor-cleanup.service" <<'UNIT'
+[Unit]
+Description=Clean up Omachy Cursor Accent after Omarchy plugin removal
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/omachy-cursor-accent/cleanup.sh
+UNIT
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  systemctl --user enable --now omachy-cursor-cleanup.path >/dev/null 2>&1 || true
+fi
+
 # Theme-set hook.
 mkdir -p "$(dirname "$HOOK")"
 if ! cmp -s "$SRC/hook/theme-set" "$HOOK" 2>/dev/null; then

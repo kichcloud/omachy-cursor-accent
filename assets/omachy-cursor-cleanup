@@ -1,0 +1,122 @@
+#!/bin/bash
+# Полная очистка Omachy Cursor Accent.
+# Вызывается systemd path-юнитом при удалении плагина через `omarchy plugin remove`,
+# а также uninstall.sh с флагом --force.
+set -uo pipefail
+
+HOME_DIR="$HOME"
+STATE="$HOME_DIR/.local/state/omarchy-bibata-accent"
+PLUGIN="$HOME_DIR/.config/omarchy/plugins/bibata-accent"
+SYSTEMD="$HOME_DIR/.config/systemd/user"
+STABLE="$HOME_DIR/.local/share/omachy-cursor-accent"
+
+# Обычный вызов из watcher'а: плагин всё ещё на месте — ничего не трогаем.
+if [[ ${1:-} != --force && -d $PLUGIN ]]; then
+  exit 0
+fi
+
+say() { printf '[omachy-cursor-cleanup] %s\n' "$*"; }
+
+prev_theme=""
+prev_size=""
+prev_x_theme=""
+prev_x_path=""
+prev_x_size=""
+prev_link=""
+if [[ -f $STATE/state.json ]] && command -v jq >/dev/null 2>&1; then
+  value() { jq -r --arg key "$1" '.[$key] // ""' "$STATE/state.json" 2>/dev/null || true; }
+  prev_theme="$(value previous_gtk_theme)"
+  prev_size="$(value previous_gtk_size)"
+  prev_x_theme="$(value previous_xcursor_theme)"
+  prev_x_path="$(value previous_xcursor_path)"
+  prev_x_size="$(value previous_xcursor_size)"
+  prev_link="$(value previous_default_link)"
+fi
+
+say "убираем хук, Lua-модуль и окружение"
+if [[ -f $HOME_DIR/.config/hypr/hyprland.lua ]] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$HOME_DIR/.config/hypr/hyprland.lua" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+out, skipping = [], False
+for line in p.read_text(encoding='utf-8').splitlines(keepends=True):
+    if '-- >>> omarchy-bibata-accent >>>' in line or '# >>> omarchy-bibata-accent >>>' in line:
+        skipping = True
+        continue
+    if skipping:
+        if '-- <<< omarchy-bibata-accent <<<' in line or '# <<< omarchy-bibata-accent <<<' in line:
+            skipping = False
+        continue
+    if 'require("hypr.bibata-accent")' in line:
+        continue
+    out.append(line)
+p.write_text(''.join(out), encoding='utf-8')
+PY
+fi
+rm -f "$HOME_DIR/.config/omarchy/hooks/theme-set.d/zz-bibata-accent" \
+      "$HOME_DIR/.config/hypr/bibata-accent.lua" \
+      "$HOME_DIR/.config/environment.d/99-bibata-accent.conf" \
+      "$HOME_DIR/.config/xsettingsd/xsettingsd.conf"
+
+say "останавливаем XSETTINGS"
+if [[ -f $STATE/xsettingsd.pid ]]; then
+  pid=$(cat "$STATE/xsettingsd.pid" 2>/dev/null || true)
+  [[ -n $pid ]] && kill -TERM "$pid" 2>/dev/null || true
+fi
+
+say "возвращаем настройки курсора"
+if command -v gsettings >/dev/null 2>&1; then
+  # Старая акцентная тема могла исчезнуть вместе с другим плагином — тогда
+  # используем штатную тему вместо несуществующей.
+  theme="$prev_theme"
+  [[ -n $theme ]] || theme="Adwaita"
+  if [[ $theme != default && $theme != Adwaita ]] &&
+     ! compgen -G "$HOME_DIR/.local/share/icons/$theme" >/dev/null &&
+     [[ ! -d /usr/share/icons/$theme ]]; then
+    theme="Adwaita"
+  fi
+  gsettings set org.gnome.desktop.interface cursor-theme "$theme" >/dev/null 2>&1 || true
+  [[ -n $prev_size ]] && gsettings set org.gnome.desktop.interface cursor-size "$prev_size" >/dev/null 2>&1 || true
+fi
+if command -v hyprctl >/dev/null 2>&1; then
+  [[ -n $prev_x_theme ]] && hyprctl setenv XCURSOR_THEME "$prev_x_theme" >/dev/null 2>&1 || hyprctl setenv XCURSOR_THEME default >/dev/null 2>&1 || true
+  [[ -n $prev_x_path ]] && hyprctl setenv XCURSOR_PATH "$prev_x_path" >/dev/null 2>&1 || true
+  [[ -n $prev_x_size ]] && hyprctl setenv XCURSOR_SIZE "$prev_x_size" >/dev/null 2>&1 || hyprctl setenv XCURSOR_SIZE 24 >/dev/null 2>&1 || true
+fi
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment --systemd XCURSOR_THEME XCURSOR_PATH XCURSOR_SIZE >/dev/null 2>&1 || true
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user unset-environment XCURSOR_THEME XCURSOR_PATH XCURSOR_SIZE >/dev/null 2>&1 || true
+fi
+
+if [[ -n $prev_link && -e $prev_link ]]; then
+  rm -f "$HOME_DIR/.local/share/icons/default" 2>/dev/null || true
+  ln -s "$prev_link" "$HOME_DIR/.local/share/icons/default" 2>/dev/null || true
+else
+  rm -f "$HOME_DIR/.local/share/icons/default" 2>/dev/null || true
+fi
+
+say "удаляем тему, состояние и файлы плагина"
+rm -rf "$HOME_DIR/.local/share/icons/Bibata-Accent" \
+       "$HOME_DIR/.local/share/icons/Bibata-Accent-A" \
+       "$HOME_DIR/.local/share/icons/Bibata-Accent-B" \
+       "$HOME_DIR/.local/share/icons/Bibata-Accent.old" \
+       "$STATE" "$HOME_DIR/.cache/omarchy-bibata-accent" "$PLUGIN"
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user disable --now omachy-cursor-cleanup.path >/dev/null 2>&1 || true
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
+rm -f "$SYSTEMD/omachy-cursor-cleanup.path" "$SYSTEMD/omachy-cursor-cleanup.service"
+rm -rf "$STABLE"
+
+if command -v hyprctl >/dev/null 2>&1; then
+  hyprctl reload config-only >/dev/null 2>&1 || true
+  restore="${prev_x_theme:-default}"
+  hyprctl setcursor "$restore" "${prev_x_size:-24}" >/dev/null 2>&1 || true
+fi
+command -v xsetroot >/dev/null 2>&1 && xsetroot -cursor_name left_ptr >/dev/null 2>&1 || true
+
+say "готово"

@@ -22,9 +22,10 @@ if ! command -v hyprcursor-util >/dev/null 2>&1; then
 fi
 
 PLUGIN="$HOME/.config/omarchy/plugins/bibata-accent"
-mkdir -p "$PLUGIN/bin" "$PLUGIN/hook"
+mkdir -p "$PLUGIN/bin" "$PLUGIN/hook" "$PLUGIN/assets"
 install -m 755 "$SRC/bin/bibata-accent" "$SRC/bin/omachy-cursor-setup" "$PLUGIN/bin/"
 install -m 644 "$SRC/manifest.json" "$SRC/README.md" "$SRC/Service.qml" "$PLUGIN/"
+install -m 755 "$SRC/assets/omachy-cursor-cleanup" "$PLUGIN/assets/"
 install -m 755 "$SRC/hook/theme-set" "$PLUGIN/hook/theme-set"
 [[ -f $PLUGIN/config.toml ]] || install -m 644 "$SRC/config.toml" "$PLUGIN/config.toml"
 

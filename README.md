@@ -65,8 +65,17 @@ v2.0.7 проверяются по SHA256). Офлайн-вариант — `sou
 ~/.config/omarchy/plugins/bibata-accent/bin/bibata-accent config
 ```
 
-Удаление: `./uninstall.sh`, затем `hyprctl reload`. Скрипт восстановит прежние
-значения GSettings, `XCURSOR_*`, симлинк `default` и курсор Hyprland.
+Удаление через Omarchy:
+
+```bash
+omarchy plugin remove bibata-accent --yes
+```
+
+Штатное удаление само по себе не запускает uninstall-скрипты, поэтому плагин
+ставит пользовательский systemd-watcher: когда каталог плагина исчезает, он
+вызывает полную очистку — хук, Lua-модуль, env, `xsettingsd`, тему и симлинки,
+а также возвращает прежние настройки курсора. Ручной вариант — `./uninstall.sh`
+из репозитория; он использует тот же скрипт очистки.
 
 ## Как устроено
 

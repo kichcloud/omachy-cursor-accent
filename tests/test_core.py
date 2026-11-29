@@ -215,6 +215,8 @@ class PinnedFixTests(unittest.TestCase):
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
         self.assertIn("omachy-cursor-setup", installer)
         self.assertIn('"service": "Service.qml"', (ROOT / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("omachy-cursor-cleanup.path", setup)
+        self.assertTrue((ROOT / "assets" / "omachy-cursor-cleanup").is_file())
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("НЕ УДАЛЯТЬ", readme)
         self.assertIn("XSETTINGS_FIX_ID", readme)
