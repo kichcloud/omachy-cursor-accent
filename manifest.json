@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "omachy-cursor-accent",
+  "name": "Omachy Cursor Accent",
+  "version": "1.0.0",
+  "author": "kichcloud",
+  "license": "MIT",
+  "description": "Bibata cursor tinted with the active Omarchy accent; one theme for Wayland and X11 applications.",
+  "kinds": ["system"],
+  "entryPoints": {
+    "script": "bin/bibata-accent"
+  }
+}

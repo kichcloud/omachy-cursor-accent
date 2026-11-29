@@ -1,0 +1,1146 @@
+#!/usr/bin/env python3
+"""Omachy Cursor Accent — an Omarchy system plugin.
+
+Rebuilds the Bibata cursor set in the colours of the active Omarchy theme and
+publishes ONE theme under ~/.local/share/icons/Bibata-Accent that contains both
+an Xcursor tree (cursors/) and a Hyprcursor tree (hyprcursors/).
+
+Wayland (Hyprland) loads the Hyprcursor part with `hyprctl setcursor`.
+X11 / XWayland / GTK / Qt applications load the Xcursor part through
+XCURSOR_THEME, GSettings and the "default" theme symlink.
+
+Both halves are rendered from the very same recolored SVGs, so the pointer
+looks identical everywhere.
+
+No third-party plugin code is used: the Xcursor writer, PNG decoder, palette
+mapping and installer were written for this plugin. The cursor artwork itself
+is upstream Bibata (GPL-3.0-or-later), downloaded and pinned by version.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import fcntl
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import signal
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+try:
+    from PIL import Image
+except ImportError:  # fall back to one rsvg-convert call per size
+    Image = None
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+THEME_NAME = "Bibata-Accent"
+# GSettings emits no change signal for an identical value, and X11 apps cache
+# cursor images by theme name. Alternating aliases make every theme change a
+# real theme switch for them; both point at the same generated theme folder.
+THEME_ALIASES = (THEME_NAME + "-A", THEME_NAME + "-B")
+BIBATA_VERSION = "2.0.7"
+BIBATA_URL = (
+    f"https://github.com/ful1e5/Bibata_Cursor/archive/refs/tags/"
+    f"v{BIBATA_VERSION}.tar.gz"
+)
+# sha256 from the official bibata-cursor-theme AUR PKGBUILD for v2.0.7.
+BIBATA_SHA256 = (
+    "1f21e5cade53d668476f973bd8ec827882a0e32c38e0e766abf007f8b3b46313"
+)
+XCURSOR_TYPE = 0xFFFD0002
+XCURSOR_MAGIC = b"Xcur"
+XCURSOR_FILE_VERSION = 0x00010000  # 1.0, as written by the stock themes here
+
+# Markers used by Bibata's render.json / svg files.
+MARKER_FILL = "#00FF00"
+MARKER_OUTLINE = "#0000FF"
+MARKER_SHADOW = "#FF0000"
+
+# Bibata's badge shapes (link, copy, dnd, person, …) use fixed colours in
+# addition to the three placeholders. Leaving them untouched makes those
+# cursors look foreign in X11 applications.
+FIXED_COLOURS = {
+    "#606060": "body", "#2c2c2c": "body",
+    "#fe0000": "fill", "#06b231": "fill", "#5f3be4": "fill",
+    "#179dd8": "fill", "#0a6857": "fill", "#f27400": "fill",
+    "#fcb813": "fill", "#f05024": "fill", "#7eba41": "fill",
+    "#32a0da": "fill", "#fdbe2a": "fill", "#f1613a": "fill",
+    "#96c865": "fill", "#4faddf": "fill",
+}
+
+DEFAULT_CONFIG = {
+    "variant": "modern",       # modern | original
+    "hand": "left",            # left | right
+    "size": 24,                # only a fallback; XCURSOR_SIZE wins
+    "xcursor_sizes": [24, 36, 48],
+    "animation_frames": 12,    # cap for the raster Xcursor animation
+    "fill": "accent",          # key in the active theme's colors.toml
+    "outline": "dark_background",
+    "shadow": "darker_background",
+    "source_dir": "",          # optional local Bibata source tree
+    "hyprcursor": True,        # build the native Wayland half too
+}
+
+HOME = Path(os.environ.get("HOME", str(Path.home())))
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+XDG_CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache"))
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share"))
+
+PLUGIN_DIR = XDG_CONFIG / "omarchy" / "plugins" / "bibata-accent"
+CONFIG_PATH = PLUGIN_DIR / "config.toml"
+STATE_DIR = XDG_STATE / "omarchy-bibata-accent"
+STATE_PATH = STATE_DIR / "state.json"
+LOG_PATH = STATE_DIR / "bibata-accent.log"
+LOCK_PATH = STATE_DIR / "apply.lock"
+CACHE_DIR = XDG_CACHE / "omarchy-bibata-accent"
+SOURCE_DIR = CACHE_DIR / f"bibata-v{BIBATA_VERSION}"
+WORK_DIR = CACHE_DIR / "work"
+ICON_DIR = XDG_DATA / "icons" / THEME_NAME
+DEFAULT_LINK = XDG_DATA / "icons" / "default"
+HYPR_LUA = XDG_CONFIG / "hypr" / "bibata-accent.lua"
+ENV_CONF = XDG_CONFIG / "environment.d" / "99-bibata-accent.conf"
+# PINNED FIX (do not remove): live cursor refresh inside Steam.
+# Verified mechanism: alternating Gtk/CursorThemeName in XSETTINGS makes CEF
+# drop its cached cursor; the next real pointer move loads the new theme.
+XSETTINGS_FIX_ID = "omarchy-bibata-accent/xsettings-cursor-refresh/v1"
+XSETTINGS_BIN = HOME / ".local" / "bin" / "xsettingsd"
+XSETTINGS_CONFIG = XDG_CONFIG / "xsettingsd" / "xsettingsd.conf"
+XSETTINGS_PID = STATE_DIR / "xsettingsd.pid"
+
+def log(message: str) -> None:
+    print(f"[bibata-accent] {message}", flush=True)
+
+
+def run(
+    cmd: list[str], *, check: bool = True, timeout: int = 30, text: bool = True
+) -> subprocess.CompletedProcess:
+    """Run a command without a shell; every argument stays literal."""
+    return subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        check=check,
+        timeout=timeout,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Configuration and theme colours
+# ---------------------------------------------------------------------------
+
+
+def load_config() -> dict:
+    config = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.is_file():
+        with CONFIG_PATH.open("rb") as handle:
+            user = tomllib.load(handle)
+        if not isinstance(user, dict):
+            raise ValueError(f"{CONFIG_PATH}: expected a TOML table")
+        for key in DEFAULT_CONFIG:
+            if key in user:
+                config[key] = user[key]
+    size_raw = os.environ.get("XCURSOR_SIZE", "")
+    if size_raw.isdigit() and int(size_raw) > 0:
+        config["size"] = int(size_raw)
+    config["size"] = max(16, min(128, int(config["size"])))
+    sizes = sorted({int(s) for s in config["xcursor_sizes"] if 8 <= int(s) <= 256})
+    if not sizes:
+        sizes = list(DEFAULT_CONFIG["xcursor_sizes"])
+    config["xcursor_sizes"] = sizes
+    config["animation_frames"] = max(1, min(54, int(config["animation_frames"])))
+    if config["variant"] not in ("modern", "original"):
+        raise ValueError("variant must be 'modern' or 'original'")
+    if config["hand"] not in ("left", "right"):
+        raise ValueError("hand must be 'left' or 'right'")
+    return config
+
+
+def theme_colors(theme_slug: str = "") -> dict[str, str]:
+    """Read the colours Omarchy staged for the active theme.
+
+    The staged copy under ~/.local/state/omarchy/current/theme already includes
+    user overlays, so it is the single source of truth. Falls back to the
+    user's theme folder and then to the packaged theme.
+    """
+    candidates: list[Path] = []
+    staged = XDG_STATE / "omarchy" / "current" / "theme" / "colors.toml"
+    if staged.is_file():
+        candidates.append(staged)
+    if theme_slug and re.fullmatch(r"[A-Za-z0-9._-]+", theme_slug):
+        candidates.append(XDG_CONFIG / "omarchy" / "themes" / theme_slug / "colors.toml")
+        omarchy_path = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
+        candidates.append(Path(omarchy_path) / "themes" / theme_slug / "colors.toml")
+    current_name = XDG_STATE / "omarchy" / "current" / "theme.name"
+    if current_name.is_file():
+        slug = current_name.read_text(encoding="utf-8", errors="replace").strip()
+        if re.fullmatch(r"[A-Za-z0-9._-]+", slug):
+            candidates.append(XDG_CONFIG / "omarchy" / "themes" / slug / "colors.toml")
+    seen: set[Path] = set()
+    for path in candidates:
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        try:
+            with path.open("rb") as handle:
+                data = tomllib.load(handle)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError(f"cannot read {path}: {exc}") from exc
+        return {str(k): str(v) for k, v in data.items()}
+    raise FileNotFoundError("no colors.toml found for the active theme")
+
+
+def parse_hex(value: str) -> tuple[int, int, int]:
+    text = value.strip()
+    if re.fullmatch(r"#[0-9A-Fa-f]{3}", text):
+        return tuple(int(c * 2, 16) for c in text[1:])  # type: ignore[return-value]
+    match = re.fullmatch(r"#?([0-9A-Fa-f]{6})([0-9A-Fa-f]{2})?", text)
+    if not match:
+        raise ValueError(f"not a hex colour: {value!r}")
+    raw = match.group(1)
+    return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+
+
+def hex_of(rgb: tuple[int, int, int]) -> str:
+    return "#{:02X}{:02X}{:02X}".format(*rgb)
+
+
+def luminance(rgb: tuple[int, int, int]) -> float:
+    def channel(value: int) -> float:
+        c = value / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (channel(v) for v in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    la, lb = luminance(a), luminance(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def palette(colors: dict[str, str], config: dict) -> dict[str, str]:
+    """Map theme colours onto Bibata's three SVG markers.
+
+    The outline is picked for legibility from theme colours, always preferring
+    the configured key unless it is too close to the fill.
+    """
+    def key(name: str, fallback: str) -> tuple[int, int, int]:
+        value = colors.get(name) or colors.get(fallback, "")
+        try:
+            return parse_hex(value)
+        except ValueError:
+            return parse_hex(fallback)
+
+    fill = key(str(config["fill"]), "#89b4fa")
+    outline_key = key(str(config["outline"]), "#111111")
+    shadow_key = key(str(config["shadow"]), "#101019")
+    foreground = key("foreground", "#ffffff")
+    background = key("background", "#111111")
+    darker = key("darker_background", "#000000")
+    light_foreground = key("light_foreground", "#ffffff")
+
+    # An accent-coloured arrow is useless if its outline vanishes into it.
+    candidates = [outline_key, background, darker, foreground, light_foreground]
+    outline = max(candidates, key=lambda c: contrast(fill, c))
+    if contrast(fill, outline) < 2.0:
+        outline = (17, 17, 17) if luminance(fill) > 0.35 else (245, 245, 245)
+
+    # The inner shadow keeps the material look without fighting the outline.
+    shadow = shadow_key
+    if contrast(shadow, outline) < 1.25:
+        shadow = darker
+
+    return {
+        "fill": hex_of(fill),
+        "outline": hex_of(outline),
+        "shadow": hex_of(shadow),
+    }
+
+
+def full_palette(colors: dict[str, str], config: dict) -> dict[str, str]:
+    """Palette plus the two theme colours used by Bibata's fixed badge fills."""
+    result = palette(colors, config)
+    result["body"] = colors.get("dark_background") or colors.get("background") or result["outline"]
+    result["foreground"] = colors.get("foreground", "#ffffff")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Bibata source management
+# ---------------------------------------------------------------------------
+
+
+def ensure_source(config: dict) -> Path:
+    override = str(config.get("source_dir") or "").strip()
+    if override:
+        source = Path(override).expanduser()
+        if not (source / "configs" / "normal" / "x.build.toml").is_file():
+            raise FileNotFoundError(f"source_dir has no Bibata build config: {source}")
+        return source
+
+    source = SOURCE_DIR
+    marker = source / ".omarchy-bibata-accent-ok"
+    if (
+        marker.is_file()
+        and all((source / "svg" / name).is_dir() for name in ("modern", "original"))
+        and list((source / "svg" / "modern" / "wait").glob("*.svg"))
+    ):
+        return source
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    log(f"downloading pinned Bibata v{BIBATA_VERSION} sources")
+    request = urllib.request.Request(BIBATA_URL, headers={"User-Agent": "omarchy-bibata-accent"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        archive = response.read()
+
+    digest = hashlib.sha256(archive).hexdigest()
+    if digest != BIBATA_SHA256:
+        raise ValueError(f"Bibata archive sha256 mismatch: {digest}")
+
+    top = f"Bibata_Cursor-{BIBATA_VERSION}"
+    staging = Path(tempfile.mkdtemp(prefix="bibata-src-", dir=CACHE_DIR))
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+            files: dict[str, bytes] = {}
+            links: dict[str, str] = {}
+            for member in tar.getmembers():
+                parts = Path(member.name).parts
+                if not parts or parts[0] != top or len(parts) == 1:
+                    continue
+                relative = str(Path(*parts[1:]))
+                if member.isfile():
+                    handle = tar.extractfile(member)
+                    if handle is not None:
+                        files[relative] = handle.read()
+                elif member.issym():
+                    links[relative] = member.linkname
+
+            def normalise(relative: str, target: str) -> str:
+                parts: list[str] = []
+                for component in (Path(relative).parent / target).parts:
+                    if component == "..":
+                        if parts:
+                            parts.pop()
+                    elif component not in (".", ""):
+                        parts.append(component)
+                return "/".join(parts)
+
+            # Upstream keeps svg/modern, svg/original, ... as symlink farms:
+            # individual SVGs and whole animation directories link into svg/groups.
+            link_targets = {
+                relative: normalise(relative, target)
+                for relative, target in links.items()
+                if not target.startswith("/")
+            }
+
+            def resolve(relative: str, visited: frozenset[str] = frozenset()) -> bytes | None:
+                """Dereference a symlink to a file, inside the archive only."""
+                if relative in visited:
+                    return None
+                if relative in files:
+                    return files[relative]
+                target = link_targets.get(relative)
+                if target is None:
+                    return None
+                return resolve(target, visited | {relative})
+
+            def write(relative: str, content: bytes) -> None:
+                destination = staging / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(content)
+
+            # Directory symlinks first (e.g. svg/modern/wait -> ../groups/shared/wait).
+            for relative, target in link_targets.items():
+                prefix = target + "/"
+                for source_path, content in files.items():
+                    if source_path.startswith(prefix):
+                        write(relative + "/" + source_path[len(prefix) :], content)
+                for source_path in link_targets:
+                    if source_path.startswith(prefix):
+                        content = resolve(source_path)
+                        if content is not None:
+                            write(relative + "/" + source_path[len(prefix) :], content)
+
+            for relative, content in files.items():
+                write(relative, content)
+            for relative in link_targets:
+                content = resolve(relative)
+                if content is not None:
+                    write(relative, content)
+
+        if SOURCE_DIR.exists():
+            shutil.rmtree(SOURCE_DIR)
+        os.replace(staging, SOURCE_DIR)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+    (SOURCE_DIR / ".omarchy-bibata-accent-ok").write_text(digest + "\n", encoding="utf-8")
+    return source
+
+
+def recolor_svg(text: str, colors: dict[str, str]) -> str:
+    replacements = (
+        (MARKER_FILL, colors["fill"]),
+        (MARKER_OUTLINE, colors["outline"]),
+        (MARKER_SHADOW, colors["shadow"]),
+    )
+    body = colors.get("body", colors["outline"])
+    foreground = colors.get("foreground", "#ffffff")
+    replacements += tuple((marker, colors.get(role, body)) for marker, role in FIXED_COLOURS.items())
+    replacements += (
+        ('fill="black"', f'fill="{body}"'),
+        ('fill="white"', f'fill="{foreground}"'),
+    )
+    for marker, colour in replacements:
+        text = re.sub(re.escape(marker), colour, text, flags=re.IGNORECASE)
+    return text
+
+
+def sample_frames(frames: list[Path], limit: int) -> list[Path]:
+    if len(frames) <= limit:
+        return frames
+    step = (len(frames) - 1) / (limit - 1) if limit > 1 else 1
+    indices = sorted({round(i * step) for i in range(limit)})
+    return [frames[i] for i in indices]
+
+
+def cursor_plan(source: Path, config: dict, colors: dict[str, str], work: Path) -> list[dict]:
+    """Resolve Bibata's x.build.toml into a list of cursors to build."""
+    hand_suffix = "-right" if config["hand"] == "right" else ""
+    svg_dir = source / "svg" / f"{config['variant']}{hand_suffix}"
+    if not svg_dir.is_dir():
+        raise FileNotFoundError(f"Bibata SVG set not found: {svg_dir}")
+    config_dir = source / "configs" / (
+        "right" if config["hand"] == "right" else "normal"
+    )
+    with (config_dir / "x.build.toml").open("rb") as handle:
+        build = tomllib.load(handle)
+
+    fallback = build.get("cursors", {}).get("fallback_settings", {})
+    default_hotspot = (int(fallback.get("x_hotspot", 128)), int(fallback.get("y_hotspot", 128)))
+    default_delay = int(fallback.get("x11_delay", 40))
+
+    out_svg = work / "svg"
+    out_svg.mkdir(parents=True, exist_ok=True)
+    plan: list[dict] = []
+
+    for name, entry in build.get("cursors", {}).items():
+        if name == "fallback_settings" or not isinstance(entry, dict):
+            continue
+        pattern = str(entry.get("png", ""))
+        if not pattern.endswith(".png"):
+            continue
+        stem = pattern[:-4]
+        if "*" in stem:
+            # Bibata keeps animation frames in svg/<variant>/<name>/<name>-NN.svg
+            stem = stem.split("*", 1)[0].rstrip("-")
+            frame_dir = svg_dir / stem
+            if frame_dir.is_dir():
+                candidates = sorted(frame_dir.glob("*.svg"))
+            else:
+                candidates = sorted(svg_dir.glob(f"{stem}*.svg"))
+            animated = True
+            # Keep every frame: Hyprcursor uses SVGs and can afford all of them.
+            # Only the raster Xcursor pass downsamples to animation_frames.
+        else:
+            candidates = [svg_dir / f"{stem}.svg"]
+            animated = False
+        candidates = [p for p in candidates if p.is_file()]
+        if not candidates:
+            log(f"warning: no SVG for {name} ({pattern}) — skipped")
+            continue
+
+        frame_paths: list[Path] = []
+        for frame in candidates:
+            target = out_svg / frame.name
+            target.write_text(recolor_svg(frame.read_text(encoding="utf-8"), colors), encoding="utf-8")
+            frame_paths.append(target)
+
+        plan.append(
+            {
+                "name": str(entry.get("x11_name", name)),
+                "frames": frame_paths,
+                "hotspot": (
+                    int(entry.get("x_hotspot", default_hotspot[0])),
+                    int(entry.get("y_hotspot", default_hotspot[1])),
+                ),
+                "delay": int(entry.get("x11_delay", default_delay)),
+                "animated": animated,
+                "symlinks": [str(s) for s in entry.get("x11_symlinks", [])],
+            }
+        )
+    if not plan:
+        raise ValueError("Bibata source produced no cursor shapes")
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# PNG decoding and Xcursor writing — implemented here, no external converter
+# ---------------------------------------------------------------------------
+
+
+def decode_png(data: bytes) -> tuple[int, int, bytes]:
+    """Decode a non-interlaced 8-bit RGB/RGBA PNG into raw RGBA bytes."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not a PNG")
+    pos = 8
+    width = height = depth = colour_type = 0
+    idat = bytearray()
+    while pos + 12 <= len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        kind = data[pos + 4 : pos + 8]
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, depth, colour_type, _, _, interlace = struct.unpack(">IIBBBBB", chunk)
+            if depth != 8 or interlace != 0 or colour_type not in (2, 6):
+                raise ValueError(f"unsupported PNG: depth={depth} type={colour_type} interlace={interlace}")
+        elif kind == b"IDAT":
+            idat.extend(chunk)
+        elif kind == b"IEND":
+            break
+    if not width or not height:
+        raise ValueError("PNG has no IHDR")
+
+    bpp = 4 if colour_type == 6 else 3
+    stride = width * bpp
+    raw = zlib.decompress(bytes(idat))
+    rows = bytearray()
+    previous = bytearray(stride)
+    offset = 0
+    for _ in range(height):
+        filter_type = raw[offset]
+        offset += 1
+        line = bytearray(raw[offset : offset + stride])
+        offset += stride
+        if len(line) != stride:
+            raise ValueError("truncated PNG")
+        if filter_type == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
+        elif filter_type == 2:
+            for i in range(stride):
+                line[i] = (line[i] + previous[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + previous[i]) >> 1)) & 0xFF
+        elif filter_type == 4:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                up = previous[i]
+                up_left = previous[i - bpp] if i >= bpp else 0
+                guess = left + up - up_left
+                distances = (abs(guess - left), abs(guess - up), abs(guess - up_left))
+                predictor = (left, up, up_left)[distances.index(min(distances))]
+                line[i] = (line[i] + predictor) & 0xFF
+        elif filter_type != 0:
+            raise ValueError(f"unknown PNG filter {filter_type}")
+        rows.extend(line)
+        previous = line
+
+    if colour_type == 2:
+        rgba = bytearray()
+        for i in range(0, len(rows), 3):
+            rgba.extend(rows[i : i + 3])
+            rgba.append(0xFF)
+        return width, height, bytes(rgba)
+    return width, height, bytes(rows)
+
+
+def render_svg(svg: Path, size: int, cache: dict) -> bytes:
+    key = (str(svg), size)
+    if key in cache:
+        return cache[key]
+    result = run(
+        ["rsvg-convert", "-w", str(size), "-h", str(size), "-f", "png", str(svg)],
+        timeout=30,
+        text=False,
+    )
+    if not result.stdout:
+        raise RuntimeError(f"rsvg-convert failed for {svg}: {result.stderr.strip()}")
+    cache[key] = result.stdout
+    return result.stdout
+
+
+def rasterize(frame: Path, size: int, cache: dict, base_size: int) -> tuple[int, int, bytes]:
+    """Render a shape once at base_size, then scale it to the requested size."""
+    key = (str(frame), size)
+    if key in cache:
+        return cache[key]
+    if Image is not None:
+        base = cache.get(str(frame))
+        if base is None:
+            width, height, rgba = decode_png(render_svg(frame, base_size, {}))
+            base = Image.frombytes("RGBA", (width, height), rgba)
+            cache[str(frame)] = base
+        result = (size, size, base.resize((size, size), Image.Resampling.LANCZOS).tobytes())
+    else:
+        result = decode_png(render_svg(frame, size, {}))
+    cache[key] = result
+    return result
+
+
+def write_xcursor(path: Path, images: list[dict]) -> None:
+    """Write an Xcursor file: 16-byte header, TOC, then 36-byte image chunks."""
+    header = struct.pack("<4sIII", XCURSOR_MAGIC, 16, XCURSOR_FILE_VERSION, len(images))
+    toc = bytearray()
+    chunks = bytearray()
+    position = len(header) + 12 * len(images)
+    for image in images:
+        rgba = image["rgba"]
+        pixels = bytearray(len(rgba))
+        # Xcursor expects premultiplied ARGB; on little-endian hosts the bytes
+        # are B,G,R,A.
+        for offset in range(0, len(rgba), 4):
+            alpha = rgba[offset + 3]
+            pixels[offset] = rgba[offset + 2] * alpha // 255
+            pixels[offset + 1] = rgba[offset + 1] * alpha // 255
+            pixels[offset + 2] = rgba[offset] * alpha // 255
+            pixels[offset + 3] = alpha
+        chunk = struct.pack(
+            "<IIIIIIIII",
+            36,
+            XCURSOR_TYPE,
+            image["size"],
+            1,
+            image["width"],
+            image["height"],
+            image["xhot"],
+            image["yhot"],
+            image["delay"],
+        ) + bytes(pixels)
+        toc.extend(struct.pack("<III", XCURSOR_TYPE, image["size"], position))
+        chunks.extend(chunk)
+        position += len(chunk)
+    path.write_bytes(header + bytes(toc) + bytes(chunks))
+
+
+def build_xcursor(plan: list[dict], config: dict, stage: Path) -> None:
+    cursor_dir = stage / "cursors"
+    cursor_dir.mkdir(parents=True, exist_ok=True)
+    render_cache: dict = {}
+    base_size = min(256, max(96, 2 * max(config["xcursor_sizes"])))
+    frames = {frame for cursor in plan for frame in cursor["frames"]}
+    workers = min(8, max(2, os.cpu_count() or 2))
+    if Image is not None:
+        # One raster per shape, in parallel; the per-size images are just
+        # in-memory rescales of it.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for frame, (width, height, rgba) in pool.map(
+                lambda item: (item, decode_png(render_svg(item, base_size, {}))), frames
+            ):
+                render_cache[str(frame)] = Image.frombytes("RGBA", (width, height), rgba)
+    else:
+        jobs = [(frame, size) for frame in frames for size in config["xcursor_sizes"]]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for (frame, size), rgba in pool.map(
+                lambda item: (item, decode_png(render_svg(item[0], item[1], {}))), jobs
+            ):
+                render_cache[(str(frame), size)] = rgba
+    for cursor in plan:
+        images: list[dict] = []
+        hx, hy = cursor["hotspot"]
+        cursor_frames = (
+            sample_frames(cursor["frames"], int(config["animation_frames"]))
+            if cursor["animated"]
+            else cursor["frames"]
+        )
+        for size in config["xcursor_sizes"]:
+            for frame in cursor_frames:
+                width, height, rgba = rasterize(frame, size, render_cache, base_size)
+                if width != size or height != size:
+                    raise ValueError(f"{frame}: rendered {width}x{height}, expected {size}x{size}")
+                images.append(
+                    {
+                        "size": size,
+                        "width": width,
+                        "height": height,
+                        "xhot": min(width - 1, max(0, round(hx * size / 256))),
+                        "yhot": min(height - 1, max(0, round(hy * size / 256))),
+                        "delay": cursor["delay"] if cursor["animated"] else 0,
+                        "rgba": rgba,
+                    }
+                )
+        write_xcursor(cursor_dir / cursor["name"], images)
+        for alias in cursor["symlinks"]:
+            if alias and alias != cursor["name"] and "/" not in alias and ".." not in alias:
+                link = cursor_dir / alias
+                if link.exists() or link.is_symlink():
+                    link.unlink()
+                link.symlink_to(cursor["name"])
+    (stage / "index.theme").write_text(
+        "[Icon Theme]\n"
+        f"Name={THEME_NAME}\n"
+        "Comment=Bibata cursors tinted with the active Omarchy theme\n"
+        "Inherits=Adwaita\n",
+        encoding="utf-8",
+    )
+    log(f"Xcursor: wrote {len(plan)} shapes × {len(config['xcursor_sizes'])} sizes")
+
+
+# ---------------------------------------------------------------------------
+# Hyprcursor working state (native Wayland half)
+# ---------------------------------------------------------------------------
+
+
+def build_hyprcursor(plan: list[dict], work: Path, stage: Path) -> None:
+    util = shutil.which("hyprcursor-util")
+    if not util:
+        log("warning: hyprcursor-util missing — Wayland will use the Xcursor fallback")
+        return
+
+    working = work / "hyprsrc"
+    if working.exists():
+        shutil.rmtree(working)
+    cursors_dir = working / "hyprcursors"
+    cursors_dir.mkdir(parents=True)
+    (working / "manifest.toml").write_text(
+        '[General]\n'
+        f'cursors_directory = "hyprcursors"\n'
+        f'name = "{THEME_NAME}"\n'
+        'description = "Bibata cursors tinted with the active Omarchy theme"\n'
+        'version = "1.0"\n'
+        'author = "omarchy-bibata-accent"\n',
+        encoding="utf-8",
+    )
+
+    for cursor in plan:
+        shape = cursors_dir / cursor["name"]
+        shape.mkdir(parents=True, exist_ok=True)
+        hx, hy = cursor["hotspot"]
+        lines = [
+            "resize_algorithm = bilinear",
+            f"hotspot_x = {hx / 256:.6f}",
+            f"hotspot_y = {hy / 256:.6f}",
+            "nominal_size = 1",
+        ]
+        for frame in cursor["frames"]:
+            if cursor["animated"]:
+                lines.append(f"define_size = 0, {frame.name}, {cursor['delay']}")
+            else:
+                lines.append(f"define_size = 0, {frame.name}")
+        overrides = [alias for alias in cursor["symlinks"] if alias and alias != cursor["name"]]
+        if overrides:
+            lines.append("define_override = " + ";".join(overrides))
+        for frame in cursor["frames"]:
+            shutil.copyfile(frame, shape / frame.name)
+        (shape / "meta.hl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    out_parent = work / "hyprout"
+    if out_parent.exists():
+        shutil.rmtree(out_parent)
+    out_parent.mkdir(parents=True)
+    result = run([util, "--create", str(working), "-o", str(out_parent)], timeout=180)
+    compiled = out_parent / f"theme_{THEME_NAME}"
+    if not compiled.is_dir():
+        raise RuntimeError(f"hyprcursor-util produced no theme: {result.stdout} {result.stderr}")
+    for item in compiled.iterdir():
+        destination = stage / item.name
+        if destination.is_dir():
+            shutil.rmtree(destination)
+        elif destination.exists() or destination.is_symlink():
+            destination.unlink()
+        if item.is_dir():
+            shutil.copytree(item, destination)
+        else:
+            shutil.copy2(item, destination)
+    log(f"Hyprcursor: wrote {len(plan)} shapes")
+
+
+# ---------------------------------------------------------------------------
+# Installation and live apply
+# ---------------------------------------------------------------------------
+
+
+def signature(colors: dict[str, str], palette_data: dict[str, str], config: dict) -> str:
+    payload = {
+        "bibata": BIBATA_VERSION,
+        "variant": config["variant"],
+        "hand": config["hand"],
+        "sizes": config["xcursor_sizes"],
+        "frames": config["animation_frames"],
+        "size": config["size"],
+        "hyprcursor": config["hyprcursor"],
+        "palette": palette_data,
+        "accent": colors.get("accent", ""),
+        "background": colors.get("background", ""),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def write_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = STATE_PATH.with_suffix(".tmp")
+    temp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temp, STATE_PATH)
+
+
+def read_state() -> dict:
+    try:
+        with STATE_PATH.open(encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def exchange_dirs(new: Path, live: Path) -> None:
+    """Atomically exchange two directories so clients never see a gap."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(new), -100, os.fsencode(live), 2) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(new))
+
+
+def install_theme(stage: Path) -> str | None:
+    ICON_DIR.parent.mkdir(parents=True, exist_ok=True)
+    if ICON_DIR.exists():
+        try:
+            exchange_dirs(stage, ICON_DIR)
+        except OSError:
+            # No RENAME_EXCHANGE on this filesystem: two renames with a
+            # brief gap, still safe enough for the compositor.
+            old = ICON_DIR.with_name(THEME_NAME + ".old")
+            shutil.rmtree(old, ignore_errors=True)
+            os.replace(ICON_DIR, old)
+            os.replace(stage, ICON_DIR)
+            stage = old
+    else:
+        os.replace(stage, ICON_DIR)
+    if stage.exists():
+        shutil.rmtree(stage, ignore_errors=True)
+
+    previous_link = None
+    if DEFAULT_LINK.is_symlink() or DEFAULT_LINK.exists():
+        previous_link = os.readlink(DEFAULT_LINK) if DEFAULT_LINK.is_symlink() else str(DEFAULT_LINK)
+        if DEFAULT_LINK.is_dir() and not DEFAULT_LINK.is_symlink():
+            shutil.rmtree(DEFAULT_LINK)
+        else:
+            DEFAULT_LINK.unlink()
+    DEFAULT_LINK.symlink_to(THEME_NAME)
+    for alias in THEME_ALIASES:
+        link = ICON_DIR.parent / alias
+        if link.is_dir() and not link.is_symlink():
+            shutil.rmtree(link)
+        elif link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(THEME_NAME)
+    return previous_link
+
+
+def gsettings_get(schema: str, key: str) -> str:
+    if not shutil.which("gsettings"):
+        return ""
+    try:
+        return run(["gsettings", "get", schema, key], timeout=10).stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def unquote(value: str) -> str:
+    return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == "'" else value
+
+
+def cursor_visibility(value: str) -> None:
+    """Toggle cursor:invisible via `hl.config` (hyprctl keyword needs a legacy parser)."""
+    run(
+        ["hyprctl", "eval", f"hl.config({{cursor = {{invisible = {value}}}}})"],
+        check=False,
+        timeout=10,
+    )
+
+
+def original_cursor_visibility() -> str:
+    current = run(["hyprctl", "getoption", "cursor:invisible"], check=False, timeout=10).stdout
+    match = re.search(r"bool:\s*(true|false)", current)
+    return "true" if match and match.group(1) == "true" else "false"
+
+
+def ensure_xsettings(theme: str, size: int) -> None:
+    """PINNED FIX — see XSETTINGS_FIX_ID and README.md. Do not remove.
+
+    Publish the cursor theme through XSETTINGS.
+
+    Chromium/CEF (Steam) does not watch GSettings, but it does watch
+    Gtk/CursorThemeName. Alternating the public alias in XSETTINGS makes it
+    drop its cached X cursor; the next real pointer movement then loads the
+    rewritten theme files with the new accent.
+    """
+    if not XSETTINGS_BIN.is_file() or not os.environ.get("DISPLAY"):
+        return
+    config_text = (
+        "# Managed by omarchy-bibata-accent.\n"
+        f'Gtk/CursorThemeName "{theme}"\n'
+        f"Gtk/CursorThemeSize {size}\n"
+    )
+    XSETTINGS_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    changed = not XSETTINGS_CONFIG.is_file() or XSETTINGS_CONFIG.read_text(encoding="utf-8") != config_text
+    if changed:
+        XSETTINGS_CONFIG.write_text(config_text, encoding="utf-8")
+
+    pid = 0
+    try:
+        pid = int(XSETTINGS_PID.read_text(encoding="utf-8"))
+        if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() != "xsettingsd":
+            pid = 0
+    except (OSError, ValueError):
+        pid = 0
+
+    if pid:
+        if changed:
+            os.kill(pid, signal.SIGHUP)
+        return
+
+    with LOG_PATH.open("a", encoding="utf-8") as logfile:
+        process = subprocess.Popen(
+            [str(XSETTINGS_BIN), "-c", str(XSETTINGS_CONFIG)],
+            stdin=subprocess.DEVNULL,
+            stdout=logfile,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    XSETTINGS_PID.write_text(f"{process.pid}\n", encoding="utf-8")
+    log(f"XSETTINGS: cursor theme {theme}")
+
+
+def apply_live(config: dict, theme: str) -> None:
+    size = config["size"]
+    cursor_path = os.pathsep.join(
+        [str(XDG_DATA / "icons"), str(HOME / ".icons"), "/usr/share/icons", "/usr/share/pixmaps"]
+    )
+
+    if shutil.which("hyprctl"):
+        for key, value in (
+            ("XCURSOR_THEME", theme),
+            ("XCURSOR_PATH", cursor_path),
+            ("XCURSOR_SIZE", str(size)),
+        ):
+            run(["hyprctl", "setenv", key, value], check=False, timeout=10)
+        # A same-size setcursor does not always redraw the visible pointer
+        # (Hyprland issue #6350); nudge the size once.
+        run(["hyprctl", "setcursor", theme, str(max(16, size - 1))], check=False, timeout=10)
+        time.sleep(0.08)
+        result = run(["hyprctl", "setcursor", theme, str(size)], check=False, timeout=10)
+        if result.returncode != 0:
+            log(f"warning: hyprctl setcursor: {result.stderr.strip()}")
+        else:
+            log(f"Wayland: hyprctl setcursor {theme} {size}")
+
+    if shutil.which("dbus-update-activation-environment"):
+        run(
+            [
+                "dbus-update-activation-environment",
+                "--systemd",
+                "XCURSOR_THEME",
+                "XCURSOR_PATH",
+                "XCURSOR_SIZE",
+            ],
+            check=False,
+            timeout=10,
+        )
+
+    if shutil.which("gsettings"):
+        run(
+            ["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", theme],
+            check=False,
+            timeout=10,
+        )
+        run(
+            ["gsettings", "set", "org.gnome.desktop.interface", "cursor-size", str(size)],
+            check=False,
+            timeout=10,
+        )
+        log(f"GTK/X11: GSettings cursor-theme={theme}, cursor-size={size}")
+
+    ensure_xsettings(theme, size)
+    if shutil.which("xsetroot") and os.environ.get("DISPLAY"):
+        run(["xsetroot", "-cursor_name", "left_ptr"], check=False, timeout=10)
+
+    env_text = (
+        "# Managed by omarchy-bibata-accent; edits are overwritten on rebuild.\n"
+        f"XCURSOR_THEME={theme}\n"
+        f"XCURSOR_PATH={cursor_path}\n"
+        f"XCURSOR_SIZE={size}\n"
+    )
+    ENV_CONF.parent.mkdir(parents=True, exist_ok=True)
+    if not ENV_CONF.is_file() or ENV_CONF.read_text(encoding="utf-8") != env_text:
+        ENV_CONF.write_text(env_text, encoding="utf-8")
+
+    # Omarchy calls theme-set hooks only at the end of a detached retint
+    # chain. A Hyprland config reload happens right after the theme is staged,
+    # so react to it here and recolour the cursor without that wait.
+    command = shlex.quote(str(PLUGIN_DIR / "bin" / "bibata-accent")) + " apply --if-changed"
+    lua = (
+        "-- Managed by omarchy-bibata-accent; edits are overwritten on rebuild.\n"
+        f'hl.env("XCURSOR_THEME", "{theme}")\n'
+        f'hl.env("XCURSOR_PATH", "{cursor_path}")\n'
+        f'hl.env("XCURSOR_SIZE", "{size}")\n'
+        "\n"
+        "if not omarchy_bibata_accent_listening then\n"
+        "  omarchy_bibata_accent_listening = true\n"
+        "  hl.on('config.reloaded', function()\n"
+        f"    hl.exec_cmd({json.dumps(command)})\n"
+        "  end)\n"
+        "end\n"
+    )
+    HYPR_LUA.parent.mkdir(parents=True, exist_ok=True)
+    if not HYPR_LUA.is_file() or HYPR_LUA.read_text(encoding="utf-8") != lua:
+        HYPR_LUA.write_text(lua, encoding="utf-8")
+
+
+def build(theme_slug: str = "", *, force: bool = False, config: dict | None = None) -> None:
+    config = config or load_config()
+    colors = theme_colors(theme_slug)
+    palette_data = full_palette(colors, config)
+    digest = signature(colors, palette_data, config)
+    state = read_state()
+    # Alternate the public theme name so GSettings and X11 apps see a change.
+    theme_name = THEME_ALIASES[0] if state.get("theme") != THEME_ALIASES[0] else THEME_ALIASES[1]
+    if not force and state.get("signature") == digest and ICON_DIR.is_dir():
+        log(f"nothing to rebuild (signature {digest})")
+        return
+
+    source = ensure_source(config)
+    if WORK_DIR.exists():
+        shutil.rmtree(WORK_DIR)
+    WORK_DIR.mkdir(parents=True)
+    plan = cursor_plan(source, config, palette_data, WORK_DIR)
+    stage = WORK_DIR / "stage"
+    stage.mkdir()
+    build_xcursor(plan, config, stage)
+    if config["hyprcursor"]:
+        build_hyprcursor(plan, WORK_DIR, stage)
+
+    previous_link = install_theme(stage)
+    write_state(
+        {
+            "signature": digest,
+            "theme": theme_name,
+            "size": config["size"],
+            "palette": palette_data,
+            "bibata": BIBATA_VERSION,
+            "previous_default_link": state.get("previous_default_link", previous_link),
+            "previous_gtk_theme": state.get(
+                "previous_gtk_theme", unquote(gsettings_get("org.gnome.desktop.interface", "cursor-theme"))
+            ),
+            "previous_gtk_size": state.get(
+                "previous_gtk_size", gsettings_get("org.gnome.desktop.interface", "cursor-size")
+            ),
+            "previous_xcursor_theme": state.get("previous_xcursor_theme", os.environ.get("XCURSOR_THEME", "")),
+            "previous_xcursor_path": state.get("previous_xcursor_path", os.environ.get("XCURSOR_PATH", "")),
+            "previous_xcursor_size": state.get("previous_xcursor_size", os.environ.get("XCURSOR_SIZE", "")),
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+    )
+    log(f"installed {ICON_DIR} (signature {digest})")
+
+
+def acquire_lock():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    handle = LOCK_PATH.open("a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="bibata-accent", description=__doc__)
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="apply",
+        choices=["build", "apply", "status", "config"],
+        help="build only, build+apply (default), show state, or dump config",
+    )
+    parser.add_argument("theme_slug", nargs="?", default="", help="theme slug from the hook")
+    parser.add_argument("--force", action="store_true", help="rebuild even if unchanged")
+    parser.add_argument(
+        "--if-changed", action="store_true", help="only act when colours or config changed"
+    )
+    parser.add_argument("--no-hyprcursor", action="store_true", help="skip the native Wayland theme")
+    parser.add_argument("--verbose", action="store_true", help="keep going with detailed subprocess errors")
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config()
+        if args.no_hyprcursor:
+            config["hyprcursor"] = False
+
+        if args.command == "config":
+            print(json.dumps(config, indent=2))
+            return 0
+        if args.command == "status":
+            state = read_state()
+            print(json.dumps(state, indent=2, sort_keys=True))
+            return 0
+
+        if args.if_changed:
+            colors = theme_colors()
+            current = full_palette(colors, config)
+            if read_state().get("signature") == signature(colors, current, config) and ICON_DIR.is_dir():
+                return 0
+
+        lock = acquire_lock()
+        if lock is None:
+            log("another build is already running — exiting")
+            return 0
+        with lock:
+            if args.command == "build":
+                build(args.theme_slug, force=args.force, config=config)
+            else:
+                # Hide before the rebuild: Hyprland's 500 ms rendering ticker
+                # hides/starts the pointer in parallel with our work, and
+                # showing it afterwards reloads the current shape from the new
+                # theme. This removes the wait from the apply path.
+                original = original_cursor_visibility()
+                cursor_visibility("true")
+                started = time.monotonic()
+                try:
+                    build(args.theme_slug, force=args.force, config=config)
+                    remaining = 0.55 - (time.monotonic() - started)
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    apply_live(config, read_state().get("theme", THEME_NAME))
+                finally:
+                    cursor_visibility(original)
+        return 0
+    except Exception as exc:  # noqa: BLE001 - a hook must never take down the theme switch
+        print(f"[bibata-accent] error: {exc}", file=sys.stderr, flush=True)
+        if args.verbose:
+            raise
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

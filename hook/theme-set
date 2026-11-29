@@ -1,0 +1,14 @@
+#!/bin/bash
+# Installed as ~/.config/omarchy/hooks/theme-set.d/zz-bibata-accent
+# "$1" is the theme slug supplied by Omarchy.
+set -u
+
+PLUGIN="$HOME/.config/omarchy/plugins/bibata-accent"
+STATE="$HOME/.local/state/omarchy-bibata-accent"
+mkdir -p "$STATE"
+
+# flock is held inside the Python program too; this keeps hooks cheap.
+{
+  echo "--- theme-set: ${1:-<unknown>} at $(date -Is)"
+  "$PLUGIN/bin/bibata-accent" apply --if-changed "${1:-}" >>"$STATE/bibata-accent.log" 2>&1 || true
+} >>"$STATE/bibata-accent.log" 2>&1

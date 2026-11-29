@@ -1,0 +1,221 @@
+"""Unit tests for the parts of bibata-accent that can run without a session."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import struct
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "bin" / "bibata-accent"
+loader = importlib.machinery.SourceFileLoader("bibata_accent", str(SCRIPT))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+ba = importlib.util.module_from_spec(spec)
+loader.exec_module(ba)
+
+
+def png_chunk(kind: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
+
+
+def make_png(width: int, height: int, rows: list[tuple[int, bytes]]) -> bytes:
+    """rows: list of (filter_type, filtered scanline bytes)."""
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    raw = b"".join(bytes([kind]) + line for kind, line in rows)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", zlib.compress(raw))
+        + png_chunk(b"IEND", b"")
+    )
+
+
+class ColourTests(unittest.TestCase):
+    def test_parse_hex(self) -> None:
+        self.assertEqual(ba.parse_hex("#abc"), (170, 187, 204))
+        self.assertEqual(ba.parse_hex("#AABBCC"), (170, 187, 204))
+        self.assertEqual(ba.parse_hex("aabbccff"), (170, 187, 204))
+        with self.assertRaises(ValueError):
+            ba.parse_hex("not-a-colour")
+
+    def test_contrast_ordering(self) -> None:
+        white = ba.parse_hex("#ffffff")
+        black = ba.parse_hex("#000000")
+        self.assertGreater(ba.contrast(white, black), 20)
+        self.assertAlmostEqual(ba.contrast(white, white), 1.0, places=5)
+
+    def test_palette_is_legible(self) -> None:
+        # A near-white accent against a light background must get a dark outline.
+        colors = {
+            "accent": "#f2f2f2",
+            "dark_background": "#e8e8e8",
+            "darker_background": "#d0d0d0",
+            "background": "#eeeeee",
+            "foreground": "#111111",
+            "light_foreground": "#ffffff",
+        }
+        result = ba.palette(colors, dict(ba.DEFAULT_CONFIG))
+        self.assertEqual(result["fill"], "#F2F2F2")
+        self.assertGreaterEqual(ba.contrast(ba.parse_hex(result["fill"]), ba.parse_hex(result["outline"])), 2.0)
+
+    def test_full_palette_adds_badge_colours(self) -> None:
+        colors = {
+            "accent": "#112233",
+            "dark_background": "#101010",
+            "foreground": "#eeeeee",
+        }
+        result = ba.full_palette(colors, dict(ba.DEFAULT_CONFIG))
+        self.assertEqual(result["body"], "#101010")
+        self.assertEqual(result["foreground"], "#eeeeee")
+
+    def test_recolour_markers_case_insensitive(self) -> None:
+        source = '<path fill="#00ff00" stroke="#0000FF"/><path fill="#FF0000"/>'
+        result = ba.recolor_svg(source, {"fill": "#112233", "outline": "#445566", "shadow": "#778899"})
+        self.assertIn('fill="#112233"', result)
+        self.assertIn('stroke="#445566"', result)
+        self.assertIn('fill="#778899"', result)
+        self.assertNotIn("00ff00", result.lower())
+
+
+class ImageFormatTests(unittest.TestCase):
+    def test_decode_png_filters(self) -> None:
+        # 2x2 RGBA: first row filter 0; second row filter 1 (Sub).
+        row0 = bytes([1, 2, 3, 255, 4, 5, 6, 255])
+        filtered1 = bytes([9, 10, 11, 255, 20, 20, 20, 0])
+        # Sub adds the pixel four bytes back: second pixel = (20+9, 20+10, 20+11, 0+255).
+        png = make_png(2, 2, [(0, row0), (1, filtered1)])
+        width, height, rgba = ba.decode_png(png)
+        self.assertEqual((width, height), (2, 2))
+        self.assertEqual(rgba[:8], row0)
+        self.assertEqual(rgba[8:16], bytes([9, 10, 11, 255, 29, 30, 31, 255]))
+
+    def test_write_xcursor(self) -> None:
+        image = {
+            "size": 24,
+            "width": 1,
+            "height": 1,
+            "xhot": 0,
+            "yhot": 0,
+            "delay": 0,
+            "rgba": bytes([10, 20, 30, 255]),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "left_ptr"
+            ba.write_xcursor(path, [image])
+            data = path.read_bytes()
+        magic, header_bytes, version, ntoc = struct.unpack_from("<4sIII", data, 0)
+        self.assertEqual(magic, b"Xcur")
+        self.assertEqual((header_bytes, ntoc), (16, 1))
+        self.assertEqual(version, ba.XCURSOR_FILE_VERSION)
+        kind, subtype, position = struct.unpack_from("<III", data, 16)
+        self.assertEqual(kind, 0xFFFD0002)
+        self.assertEqual(subtype, 24)
+        self.assertEqual(position, 28)
+        fields = struct.unpack_from("<IIIIIIIII", data, position)
+        self.assertEqual(fields, (36, 0xFFFD0002, 24, 1, 1, 1, 0, 0, 0))
+        # Premultiplied ARGB stored little-endian => B, G, R, A.
+        self.assertEqual(data[position + 36 : position + 40], bytes([30, 20, 10, 255]))
+
+    def test_write_xcursor_premultiplies_alpha(self) -> None:
+        image = {
+            "size": 24,
+            "width": 1,
+            "height": 1,
+            "xhot": 0,
+            "yhot": 0,
+            "delay": 0,
+            "rgba": bytes([200, 100, 50, 128]),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cursor"
+            ba.write_xcursor(path, [image])
+            data = path.read_bytes()
+        position = struct.unpack_from("<III", data, 16)[2]
+        header_size = struct.unpack_from("<I", data, position)[0]
+        # 200*128//255 = 100, 100*128//255 = 50, 50*128//255 = 25.
+        self.assertEqual(
+            data[position + header_size : position + header_size + 4],
+            bytes([25, 50, 100, 128]),
+        )
+
+    def test_sample_frames(self) -> None:
+        frames = [Path(f"f{i:02d}.svg") for i in range(10)]
+        sampled = ba.sample_frames(frames, 3)
+        self.assertEqual([p.name for p in sampled], ["f00.svg", "f04.svg", "f09.svg"])
+        self.assertEqual(ba.sample_frames(frames, 50), frames)
+
+
+class SourceTests(unittest.TestCase):
+    def test_cursor_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "configs" / "normal"
+            cfg.mkdir(parents=True)
+            (cfg / "x.build.toml").write_text(
+                "[cursors.fallback_settings]\n"
+                "x11_sizes = [24]\n"
+                "x_hotspot = 128\n"
+                "y_hotspot = 128\n"
+                "x11_delay = 40\n"
+                "[cursors.left_ptr]\n"
+                "png = 'left_ptr.png'\n"
+                "x_hotspot = 55\n"
+                "y_hotspot = 17\n"
+                "x11_name = 'left_ptr'\n"
+                "x11_symlinks = ['arrow', 'default']\n"
+                "[cursors.wait]\n"
+                "png = 'wait-*.png'\n"
+                "x11_name = 'wait'\n",
+                encoding="utf-8",
+            )
+            svg = root / "svg" / "modern"
+            (svg / "wait").mkdir(parents=True)
+            (svg / "left_ptr.svg").write_text('<svg fill="#00FF00"/>', encoding="utf-8")
+            for i in range(1, 5):
+                (svg / "wait" / f"wait-{i:02d}.svg").write_text(
+                    '<svg stroke="#0000FF"/>', encoding="utf-8"
+                )
+            config = dict(ba.DEFAULT_CONFIG)
+            config["animation_frames"] = 2
+            plan = ba.cursor_plan(root, config, {"fill": "#AABBCC", "outline": "#102030", "shadow": "#000000"}, root / "work")
+            self.assertEqual(len(plan), 2)
+            by_name = {item["name"]: item for item in plan}
+            self.assertEqual(by_name["left_ptr"]["hotspot"], (55, 17))
+            self.assertEqual(by_name["left_ptr"]["symlinks"], ["arrow", "default"])
+            self.assertEqual(len(by_name["wait"]["frames"]), 4)  # all frames go to Hyprcursor
+            self.assertEqual(len(ba.sample_frames(by_name["wait"]["frames"], 2)), 2)  # Xcursor cap
+            self.assertTrue(by_name["wait"]["animated"])
+            self.assertIn("#AABBCC", by_name["left_ptr"]["frames"][0].read_text(encoding="utf-8"))
+
+
+class PinnedFixTests(unittest.TestCase):
+    """Guard the Steam XSETTINGS fix against accidental removal.
+
+    This is deliberate: a future cleanup must fail loudly rather than silently
+    reintroducing the cached-cursor bug in Steam.
+    """
+
+    def test_xsettings_fix_is_pinned(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("XSETTINGS_FIX_ID", source)
+        self.assertIn("Gtk/CursorThemeName", source)
+        self.assertIn("signal.SIGHUP", source)
+        self.assertIn("ensure_xsettings(theme, size)", source)
+        installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("xsettingsd", installer)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("НЕ УДАЛЯТЬ", readme)
+        self.assertIn("XSETTINGS_FIX_ID", readme)
+
+
+if __name__ == "__main__":
+    unittest.main()

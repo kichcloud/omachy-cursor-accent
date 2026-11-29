@@ -1,0 +1,35 @@
+# Settings installed to ~/.config/omarchy/plugins/bibata-accent/config.toml.
+# Run `bibata-accent apply --force` after editing.
+
+# Bibata artwork: "modern" (rounded) or "original" (sharp).
+variant = "modern"
+
+# Handedness: "left" or "right".
+hand = "left"
+
+# Pointer size. XCURSOR_SIZE from the session overrides this value.
+size = 24
+
+# Pixel sizes written into the Xcursor file (Wayland uses SVG and scales freely).
+# Three sizes are enough — Xcursor picks the nearest one — and keep the rebuild fast.
+xcursor_sizes = [24, 36, 48]
+
+# Upstream animations have 54 frames; rasterizing all of them for Xcursor is
+# slow. 12 evenly spaced frames keep the animation smooth at a fraction of the
+# build time. Hyprcursor always receives all frames.
+animation_frames = 12
+
+# Keys from the active theme's colors.toml. The outline is additionally checked
+# for contrast against the fill and swapped for a contrasting theme colour if
+# necessary (so light and dark themes both stay readable).
+fill = "accent"
+outline = "dark_background"
+shadow = "darker_background"
+
+# Leave empty to download and verify the pinned upstream Bibata v2.0.7 source.
+# Point this at a local checkout of Bibata_Cursor if you are offline.
+source_dir = ""
+
+# Build ~/.local/share/icons/Bibata-Accent/hyprcursors as well. Needs
+# hyprcursor-util; when it is missing the plugin falls back to Xcursor.
+hyprcursor = true
