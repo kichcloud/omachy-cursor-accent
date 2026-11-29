@@ -52,22 +52,16 @@ if [[ -f $STATE/xsettingsd.pid ]]; then
   pid=$(cat "$STATE/xsettingsd.pid" 2>/dev/null || true)
   [[ -n $pid ]] && kill -TERM "$pid" 2>/dev/null || true
 fi
+# На случай утерянного pid-файла.
+pkill -f "$HOME_DIR/.local/bin/xsettingsd" 2>/dev/null || true
 
 say "возвращаем настройки курсора"
+# Сброс к значениям схемы, а не к prev_* из state: state мог запомнить нашу
+# же тему, а каталог темы сейчас удаляется. gsettings reset убирает ключ
+# полностью, поэтому позже его не подхватит обработчик темы.
 if command -v gsettings >/dev/null 2>&1; then
-  # Старая акцентная тема могла исчезнуть вместе с другим плагином — тогда
-  # используем штатную тему вместо несуществующей.
-  theme="$prev_theme"
-  [[ -n $theme ]] || theme="Adwaita"
-  # Никогда не оставляем GSettings на нашей теме: её каталог сейчас будет удалён.
-  [[ $theme == Bibata-Accent* ]] && theme="Adwaita"
-  if [[ $theme != default && $theme != Adwaita ]] &&
-     ! compgen -G "$HOME_DIR/.local/share/icons/$theme" >/dev/null &&
-     [[ ! -d /usr/share/icons/$theme ]]; then
-    theme="Adwaita"
-  fi
-  gsettings set org.gnome.desktop.interface cursor-theme "$theme" >/dev/null 2>&1 || true
-  [[ -n $prev_size ]] && gsettings set org.gnome.desktop.interface cursor-size "$prev_size" >/dev/null 2>&1 || true
+  gsettings reset org.gnome.desktop.interface cursor-theme >/dev/null 2>&1 || true
+  gsettings reset org.gnome.desktop.interface cursor-size >/dev/null 2>&1 || true
 fi
 if command -v hyprctl >/dev/null 2>&1; then
   [[ -n $prev_x_theme ]] && hyprctl setenv XCURSOR_THEME "$prev_x_theme" >/dev/null 2>&1 || hyprctl setenv XCURSOR_THEME default >/dev/null 2>&1 || true
@@ -104,9 +98,16 @@ rm -rf "$STABLE"
 
 if command -v hyprctl >/dev/null 2>&1; then
   hyprctl reload config-only >/dev/null 2>&1 || true
-  restore="${prev_x_theme:-default}"
-  hyprctl setcursor "$restore" "${prev_x_size:-24}" >/dev/null 2>&1 || true
+  hyprctl setcursor default 24 >/dev/null 2>&1 || true
 fi
 command -v xsetroot >/dev/null 2>&1 && xsetroot -cursor_name left_ptr >/dev/null 2>&1 || true
+
+# Хуки смены темы могут срабатывать чуть позже cleanup — повторяем сброс.
+sleep 1
+if command -v gsettings >/dev/null 2>&1; then
+  gsettings reset org.gnome.desktop.interface cursor-theme >/dev/null 2>&1 || true
+  gsettings reset org.gnome.desktop.interface cursor-size >/dev/null 2>&1 || true
+fi
+hyprctl setcursor default 24 >/dev/null 2>&1 || true
 
 say "готово"
