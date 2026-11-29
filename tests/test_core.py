@@ -197,6 +197,30 @@ class SourceTests(unittest.TestCase):
             self.assertIn("#AABBCC", by_name["left_ptr"]["frames"][0].read_text(encoding="utf-8"))
 
 
+class HyprModuleTests(unittest.TestCase):
+    """The Lua require must never be duplicated, even if setup runs twice."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        script = ROOT / "bin" / "register-hypr-module.py"
+        loader = importlib.machinery.SourceFileLoader("register_hypr_module", str(script))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.module = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.module)
+
+    def test_registration_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hyprland.lua"
+            path.write_text('require("hypr.monitors")\n', encoding="utf-8")
+            self.module.normalize(path, remove=False)
+            self.module.normalize(path, remove=False)
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count('require("hypr.bibata-accent")'), 1)
+            self.assertEqual(text.count("-- >>> omarchy-bibata-accent >>>"), 1)
+            self.module.normalize(path, remove=True)
+            self.assertNotIn("hypr.bibata-accent", path.read_text(encoding="utf-8"))
+
+
 class PinnedFixTests(unittest.TestCase):
     """Guard the Steam XSETTINGS fix against accidental removal.
 

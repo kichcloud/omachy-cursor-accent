@@ -34,25 +34,12 @@ if [[ -f $STATE/state.json ]] && command -v jq >/dev/null 2>&1; then
 fi
 
 say "убираем хук, Lua-модуль и окружение"
-if [[ -f $HOME_DIR/.config/hypr/hyprland.lua ]] && command -v python3 >/dev/null 2>&1; then
-  python3 - "$HOME_DIR/.config/hypr/hyprland.lua" <<'PY'
-import sys
-from pathlib import Path
-p = Path(sys.argv[1])
-out, skipping = [], False
-for line in p.read_text(encoding='utf-8').splitlines(keepends=True):
-    if '-- >>> omarchy-bibata-accent >>>' in line or '# >>> omarchy-bibata-accent >>>' in line:
-        skipping = True
-        continue
-    if skipping:
-        if '-- <<< omarchy-bibata-accent <<<' in line or '# <<< omarchy-bibata-accent <<<' in line:
-            skipping = False
-        continue
-    if 'require("hypr.bibata-accent")' in line:
-        continue
-    out.append(line)
-p.write_text(''.join(out), encoding='utf-8')
-PY
+helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/bin/register-hypr-module.py"
+[[ -f $helper ]] || helper="$STABLE/register-hypr-module.py"
+if [[ -f $HOME_DIR/.config/hypr/hyprland.lua && -f $helper ]] && command -v python3 >/dev/null 2>&1; then
+  lock="$HOME_DIR/.local/state/omarchy-bibata-accent/hypr-config.lock"
+  mkdir -p "$(dirname "$lock")" 2>/dev/null || true
+  flock -x "$lock" python3 "$helper" "$HOME_DIR/.config/hypr/hyprland.lua" --remove >/dev/null 2>&1 || true
 fi
 rm -f "$HOME_DIR/.config/omarchy/hooks/theme-set.d/zz-bibata-accent" \
       "$HOME_DIR/.config/hypr/bibata-accent.lua" \

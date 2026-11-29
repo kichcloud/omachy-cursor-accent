@@ -42,6 +42,7 @@ STABLE="$HOME/.local/share/omachy-cursor-accent"
 SYSTEMD="$HOME/.config/systemd/user"
 mkdir -p "$STABLE" "$SYSTEMD"
 install -m 755 "$SRC/assets/omachy-cursor-cleanup" "$STABLE/cleanup.sh"
+install -m 755 "$SRC/bin/register-hypr-module.py" "$STABLE/register-hypr-module.py"
 cat >"$SYSTEMD/omachy-cursor-cleanup.path" <<'UNIT'
 [Unit]
 Description=Omachy Cursor Accent removal watcher
@@ -72,14 +73,16 @@ if ! cmp -s "$SRC/hook/theme-set" "$HOOK" 2>/dev/null; then
   install -m 755 "$SRC/hook/theme-set" "$HOOK"
 fi
 
-# Hyprland module registration (one marked line, added once).
+# Hyprland module registration. The helper removes any old/duplicate blocks
+# first and writes exactly one; flock prevents a race between the shell
+# service and a manual install.
 if command -v hyprctl >/dev/null 2>&1; then
   [[ -f $LUAFILE ]] || touch "$LUAFILE"
-  if ! grep -Fq 'require("hypr.bibata-accent")' "$LUAFILE"; then
-    cp -p "$LUAFILE" "${LUAFILE}.bak.$(date +%s)" 2>/dev/null || true
-    printf '\n%s\nrequire("hypr.bibata-accent")\n%s\n' \
-      '-- >>> omarchy-bibata-accent >>>' '-- <<< omarchy-bibata-accent <<<' >>"$LUAFILE"
+  lock="$LOG_DIR/hypr-config.lock"
+  if flock -x "$lock" python3 "$SRC/bin/register-hypr-module.py" "$LUAFILE" >/dev/null 2>&1; then
     log "registered Hyprland module"
+  else
+    log "failed to register Hyprland module"
   fi
 fi
 
