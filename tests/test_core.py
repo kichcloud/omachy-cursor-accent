@@ -234,6 +234,10 @@ class PinnedFixTests(unittest.TestCase):
         self.assertIn("Gtk/CursorThemeName", source)
         self.assertIn("signal.SIGHUP", source)
         self.assertIn("ensure_xsettings(theme, size)", source)
+        # The compositor refresh must survive a concurrent `hyprctl reload`
+        # resetting runtime config overrides.
+        self.assertIn('if original_cursor_visibility() != "true":', source)
+        self.assertIn("timeout = 400", source)
         setup = (ROOT / "bin" / "omachy-cursor-setup").read_text(encoding="utf-8")
         self.assertIn("xsettingsd", setup)
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")

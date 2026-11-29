@@ -1002,7 +1002,9 @@ def apply_live(config: dict, theme: str) -> None:
         "if not omarchy_bibata_accent_listening then\n"
         "  omarchy_bibata_accent_listening = true\n"
         "  hl.on('config.reloaded', function()\n"
-        f"    hl.exec_cmd({json.dumps(command)})\n"
+        "    hl.timer(function()\n"
+        f"      hl.exec_cmd({json.dumps(command)})\n"
+        "    end, { timeout = 400, type = 'oneshot' })\n"
         "  end)\n"
         "end\n"
     )
@@ -1128,9 +1130,18 @@ def main(argv: list[str] | None = None) -> int:
                 started = time.monotonic()
                 try:
                     build(args.theme_slug, force=args.force, config=config)
-                    remaining = 0.55 - (time.monotonic() - started)
-                    if remaining > 0:
-                        time.sleep(remaining)
+                    # `hyprctl reload` from the theme switch resets runtime
+                    # config overrides, including our hidden cursor. If that
+                    # happened, hide again now that the reload is over —
+                    # otherwise the final "show" is a no-op and the compositor
+                    # keeps the old cursor image until a shape change.
+                    if original_cursor_visibility() != "true":
+                        cursor_visibility("true")
+                        time.sleep(0.6)
+                    else:
+                        remaining = 0.55 - (time.monotonic() - started)
+                        if remaining > 0:
+                            time.sleep(remaining)
                     apply_live(config, read_state().get("theme", THEME_NAME))
                 finally:
                     cursor_visibility(original)
