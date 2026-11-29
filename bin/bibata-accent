@@ -125,7 +125,10 @@ XDG_CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache"))
 XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
 XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share"))
 
-PLUGIN_DIR = XDG_CONFIG / "omarchy" / "plugins" / "bibata-accent"
+# Derived from the script location so renames/manual installs cannot desync
+# the code from its configuration. Omarchy installs this file as
+# ~/.config/omarchy/plugins/<id>/bin/bibata-accent.
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PLUGIN_DIR / "config.toml"
 STATE_DIR = XDG_STATE / "omarchy-bibata-accent"
 STATE_PATH = STATE_DIR / "state.json"
@@ -193,7 +196,11 @@ def load_config() -> dict:
     sizes = sorted({int(s) for s in config["xcursor_sizes"] if 8 <= int(s) <= 256})
     if not sizes:
         sizes = list(DEFAULT_CONFIG["xcursor_sizes"])
-    config["xcursor_sizes"] = sizes
+    # XCURSOR_SIZE may differ from the configured raster sizes. Include it so
+    # X11 clients get a native bitmap instead of a scaled one.
+    if config["size"] not in sizes:
+        sizes.append(config["size"])
+    config["xcursor_sizes"] = sorted(sizes)
     config["animation_frames"] = max(1, min(54, int(config["animation_frames"])))
     if config["variant"] not in ("modern", "original"):
         raise ValueError("variant must be 'modern' or 'original'")
@@ -840,15 +847,22 @@ def build_hyprcursor(plan: list[dict], work: Path, stage: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def next_theme_name(state: dict) -> str:
+    """Alternate the public alias so X11 apps and CEF see a real theme switch."""
+    return THEME_ALIASES[0] if state.get("theme") != THEME_ALIASES[0] else THEME_ALIASES[1]
+
+
 def signature(colors: dict[str, str], palette_data: dict[str, str], config: dict) -> str:
+    # `size` only affects the live setcursor call, not the files on disk, so it
+    # is compared separately in main() to avoid a pointless full rebuild.
     payload = {
         "bibata": BIBATA_VERSION,
         "variant": config["variant"],
         "hand": config["hand"],
         "sizes": config["xcursor_sizes"],
         "frames": config["animation_frames"],
-        "size": config["size"],
         "hyprcursor": config["hyprcursor"],
+        "source_dir": str(Path(str(config.get("source_dir") or "")).expanduser()),
         "palette": palette_data,
         "accent": colors.get("accent", ""),
         "background": colors.get("background", ""),
@@ -879,7 +893,8 @@ def exchange_dirs(new: Path, live: Path) -> None:
         raise OSError(error, os.strerror(error), str(new))
 
 
-def install_theme(stage: Path) -> str | None:
+def install_theme(stage: Path) -> dict[str, str | None]:
+    """Install the theme and describe what `default` was before, for cleanup."""
     ICON_DIR.parent.mkdir(parents=True, exist_ok=True)
     if ICON_DIR.exists():
         try:
@@ -897,13 +912,20 @@ def install_theme(stage: Path) -> str | None:
     if stage.exists():
         shutil.rmtree(stage, ignore_errors=True)
 
-    previous_link = None
-    if DEFAULT_LINK.is_symlink() or DEFAULT_LINK.exists():
-        previous_link = os.readlink(DEFAULT_LINK) if DEFAULT_LINK.is_symlink() else str(DEFAULT_LINK)
-        if DEFAULT_LINK.is_dir() and not DEFAULT_LINK.is_symlink():
-            shutil.rmtree(DEFAULT_LINK)
-        else:
-            DEFAULT_LINK.unlink()
+    previous: dict[str, str | None] = {"target": None, "kind": None}
+    if DEFAULT_LINK.is_symlink():
+        previous["target"] = os.readlink(DEFAULT_LINK)
+        previous["kind"] = "symlink"
+        DEFAULT_LINK.unlink()
+    elif DEFAULT_LINK.is_dir():
+        # A real directory is not a symlink target: storing its own path would
+        # make cleanup create a self-referential link.
+        previous["kind"] = "dir"
+        shutil.rmtree(DEFAULT_LINK)
+    elif DEFAULT_LINK.exists():
+        previous["target"] = str(DEFAULT_LINK)
+        previous["kind"] = "file"
+        DEFAULT_LINK.unlink()
     DEFAULT_LINK.symlink_to(THEME_NAME)
     for alias in THEME_ALIASES:
         link = ICON_DIR.parent / alias
@@ -912,7 +934,7 @@ def install_theme(stage: Path) -> str | None:
         elif link.exists() or link.is_symlink():
             link.unlink()
         link.symlink_to(THEME_NAME)
-    return previous_link
+    return previous
 
 
 def gsettings_get(schema: str, key: str) -> str:
@@ -1091,7 +1113,7 @@ def build(theme_slug: str = "", *, force: bool = False, config: dict | None = No
     digest = signature(colors, palette_data, config)
     state = read_state()
     # Alternate the public theme name so GSettings and X11 apps see a change.
-    theme_name = THEME_ALIASES[0] if state.get("theme") != THEME_ALIASES[0] else THEME_ALIASES[1]
+    theme_name = next_theme_name(state)
     if not force and state.get("signature") == digest and ICON_DIR.is_dir():
         log(f"nothing to rebuild (signature {digest})")
         return
@@ -1107,7 +1129,7 @@ def build(theme_slug: str = "", *, force: bool = False, config: dict | None = No
     if config["hyprcursor"]:
         build_hyprcursor(plan, WORK_DIR, stage)
 
-    previous_link = install_theme(stage)
+    previous = install_theme(stage)
     write_state(
         {
             "signature": digest,
@@ -1115,7 +1137,8 @@ def build(theme_slug: str = "", *, force: bool = False, config: dict | None = No
             "size": config["size"],
             "palette": palette_data,
             "bibata": BIBATA_VERSION,
-            "previous_default_link": state.get("previous_default_link", previous_link),
+            "previous_default_link": state.get("previous_default_link", previous["target"]),
+            "previous_default_link_kind": state.get("previous_default_link_kind", previous["kind"]),
             "previous_gtk_theme": state.get(
                 "previous_gtk_theme", unquote(gsettings_get("org.gnome.desktop.interface", "cursor-theme"))
             ),
@@ -1159,6 +1182,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("theme_slug", nargs="?", default="", help="theme slug from the hook")
     parser.add_argument("--force", action="store_true", help="rebuild even if unchanged")
     parser.add_argument(
+        "--refresh", action="store_true", help="toggle the alias and re-apply without rebuilding"
+    )
+    parser.add_argument(
         "--if-changed", action="store_true", help="only act when colours or config changed"
     )
     parser.add_argument("--no-hyprcursor", action="store_true", help="skip the native Wayland theme")
@@ -1178,11 +1204,21 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(state, indent=2, sort_keys=True))
             return 0
 
+        skip_build = False
         if args.if_changed:
             colors = theme_colors()
             current = full_palette(colors, config)
-            if read_state().get("signature") == signature(colors, current, config) and ICON_DIR.is_dir():
-                return 0
+            cached = read_state()
+            if cached.get("signature") == signature(colors, current, config) and ICON_DIR.is_dir():
+                if cached.get("size") == config["size"]:
+                    return 0
+                # Only the live size changed: publish it without re-rendering.
+                skip_build = True
+
+        # `--refresh` is the escape hatch for caches that ignore GSettings:
+        # flip A/B and re-apply the very same theme files.
+        if args.refresh and ICON_DIR.is_dir() and (skip_build or not args.if_changed):
+            skip_build = True
 
         lock = acquire_lock()
         if lock is None:
@@ -1191,6 +1227,13 @@ def main(argv: list[str] | None = None) -> int:
         with lock:
             if args.command == "build":
                 build(args.theme_slug, force=args.force, config=config)
+            elif args.refresh and skip_build:
+                cached = read_state()
+                theme = next_theme_name(cached)
+                cached["theme"] = theme
+                cached["size"] = config["size"]
+                write_state(cached)
+                apply_live(config, theme)
             else:
                 # Hide before the rebuild: Hyprland's 500 ms rendering ticker
                 # hides/starts the pointer in parallel with our work, and
@@ -1200,7 +1243,12 @@ def main(argv: list[str] | None = None) -> int:
                 cursor_visibility("true")
                 started = time.monotonic()
                 try:
-                    build(args.theme_slug, force=args.force, config=config)
+                    if skip_build:
+                        cached = read_state()
+                        cached["size"] = config["size"]
+                        write_state(cached)
+                    else:
+                        build(args.theme_slug, force=args.force, config=config)
                     # `hyprctl reload` from the theme switch resets runtime
                     # config overrides, including our hidden cursor. If that
                     # happened, hide again now that the reload is over —

@@ -63,7 +63,12 @@ v2.0.7 проверяются по SHA256). Офлайн-вариант — `sou
 ~/.config/omarchy/plugins/bibata-accent/bin/bibata-accent build --force
 ~/.config/omarchy/plugins/bibata-accent/bin/bibata-accent status
 ~/.config/omarchy/plugins/bibata-accent/bin/bibata-accent config
+~/.config/omarchy/plugins/bibata-accent/bin/bibata-accent apply --refresh
 ```
+
+`--refresh` переключает публичное имя `Bibata-Accent-A/B` и повторно публикует
+его без пересборки — полезно, если приложение (например, Steam) закешировало
+курсор, а цвета темы не менялись.
 
 Окно скрытия указателя при живом применении можно подстроить переменной
 `OMACHY_CURSOR_REFRESH_WINDOW` (секунды, по умолчанию `0.12`). Значение `0.55`

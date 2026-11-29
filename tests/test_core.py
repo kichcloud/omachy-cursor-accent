@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
 import struct
 import tempfile
 import unittest
 import zlib
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +78,22 @@ class ColourTests(unittest.TestCase):
         result = ba.full_palette(colors, dict(ba.DEFAULT_CONFIG))
         self.assertEqual(result["body"], "#101010")
         self.assertEqual(result["foreground"], "#eeeeee")
+
+    def test_signature_ignores_live_size_but_tracks_source(self) -> None:
+        config = dict(ba.DEFAULT_CONFIG)
+        colors = {"accent": "#112233"}
+        palette = ba.full_palette(colors, config)
+        signature = ba.signature(colors, palette, config)
+        size_only = dict(config, size=64)
+        self.assertEqual(signature, ba.signature(colors, palette, size_only))
+        other_source = dict(config, source_dir="/tmp/other-bibata")
+        self.assertNotEqual(signature, ba.signature(colors, palette, other_source))
+
+    def test_next_theme_name_alternates(self) -> None:
+        first, second = ba.THEME_ALIASES
+        self.assertEqual(ba.next_theme_name({}), first)
+        self.assertEqual(ba.next_theme_name({"theme": first}), second)
+        self.assertEqual(ba.next_theme_name({"theme": second}), first)
 
     def test_recolour_markers_case_insensitive(self) -> None:
         source = '<path fill="#00ff00" stroke="#0000FF"/><path fill="#FF0000"/>'
@@ -255,6 +273,39 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(len(ba.sample_frames(by_name["wait"]["frames"], 2)), 2)  # Xcursor cap
             self.assertTrue(by_name["wait"]["animated"])
             self.assertIn("#AABBCC", by_name["left_ptr"]["frames"][0].read_text(encoding="utf-8"))
+
+    def test_load_config_includes_session_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text("xcursor_sizes = [24]\n", encoding="utf-8")
+            original = ba.CONFIG_PATH
+            ba.CONFIG_PATH = path
+            try:
+                with mock.patch.dict(os.environ, {"XCURSOR_SIZE": "64"}):
+                    config = ba.load_config()
+            finally:
+                ba.CONFIG_PATH = original
+        self.assertEqual(config["size"], 64)
+        self.assertIn(64, config["xcursor_sizes"])
+
+    def test_install_theme_records_real_default_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icons = root / "icons"
+            default = icons / "default"
+            default.mkdir(parents=True)
+            stage = root / "stage"
+            (stage / "cursors").mkdir(parents=True)
+            original = (ba.ICON_DIR, ba.DEFAULT_LINK)
+            ba.ICON_DIR = icons / ba.THEME_NAME
+            ba.DEFAULT_LINK = default
+            try:
+                previous = ba.install_theme(stage)
+                self.assertEqual(previous["kind"], "dir")
+                self.assertIsNone(previous["target"])
+                self.assertTrue(default.is_symlink())
+            finally:
+                ba.ICON_DIR, ba.DEFAULT_LINK = original
 
 
 class HyprModuleTests(unittest.TestCase):

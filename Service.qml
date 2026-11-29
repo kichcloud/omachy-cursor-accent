@@ -8,8 +8,11 @@ import qs.Commons
 Item {
   id: root
 
-  readonly property string setupScript: Quickshell.env("HOME") +
-    "/.config/omarchy/plugins/bibata-accent/bin/omachy-cursor-setup"
+  // Resolve relative to this component instead of hardcoding the plugin id.
+  readonly property string setupScript: {
+    const url = Qt.resolvedUrl("bin/omachy-cursor-setup").toString();
+    return url.startsWith("file://") ? decodeURIComponent(url.slice(7)) : url;
+  }
 
   Component.onCompleted: Qt.callLater(function() {
     Util.execArgv([setupScript])

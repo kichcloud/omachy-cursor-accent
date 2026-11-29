@@ -67,11 +67,15 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user enable --now omachy-cursor-cleanup.path >/dev/null 2>&1 || true
 fi
 
-# Theme-set hook.
+# Theme-set hook. Bake the absolute script path into the installed copy: the
+# hook itself does not know where the plugin lives.
 mkdir -p "$(dirname "$HOOK")"
-if ! cmp -s "$SRC/hook/theme-set" "$HOOK" 2>/dev/null; then
-  install -m 755 "$SRC/hook/theme-set" "$HOOK"
+hook_tmp="$(mktemp)"
+sed "s|@BIBATA_ACCENT_BIN@|$SRC/bin/bibata-accent|" "$SRC/hook/theme-set" >"$hook_tmp"
+if ! cmp -s "$hook_tmp" "$HOOK" 2>/dev/null; then
+  install -m 755 "$hook_tmp" "$HOOK"
 fi
+rm -f "$hook_tmp"
 
 # Publish the session variables into an already running user session.
 if command -v systemctl >/dev/null 2>&1; then

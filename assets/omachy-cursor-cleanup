@@ -23,6 +23,7 @@ prev_x_theme=""
 prev_x_path=""
 prev_x_size=""
 prev_link=""
+prev_link_kind=""
 if [[ -f $STATE/state.json ]] && command -v jq >/dev/null 2>&1; then
   value() { jq -r --arg key "$1" '.[$key] // ""' "$STATE/state.json" 2>/dev/null || true; }
   prev_theme="$(value previous_gtk_theme)"
@@ -31,6 +32,7 @@ if [[ -f $STATE/state.json ]] && command -v jq >/dev/null 2>&1; then
   prev_x_path="$(value previous_xcursor_path)"
   prev_x_size="$(value previous_xcursor_size)"
   prev_link="$(value previous_default_link)"
+  prev_link_kind="$(value previous_default_link_kind)"
 fi
 
 say "убираем хук, Lua-модуль и окружение"
@@ -75,11 +77,19 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user unset-environment XCURSOR_THEME XCURSOR_PATH XCURSOR_SIZE >/dev/null 2>&1 || true
 fi
 
-if [[ -n $prev_link && -e $prev_link ]]; then
-  rm -f "$HOME_DIR/.local/share/icons/default" 2>/dev/null || true
-  ln -s "$prev_link" "$HOME_DIR/.local/share/icons/default" 2>/dev/null || true
-else
-  rm -f "$HOME_DIR/.local/share/icons/default" 2>/dev/null || true
+ICONS="$HOME_DIR/.local/share/icons"
+rm -f "$ICONS/default" 2>/dev/null || true
+if [[ $prev_link_kind == dir ]]; then
+  # The old code could not restore a real directory; now we at least leave a
+  # usable empty one instead of a self-referential symlink.
+  mkdir -p "$ICONS/default" 2>/dev/null || true
+elif [[ -n $prev_link && $prev_link != "$ICONS/default" ]]; then
+  if [[ $prev_link == /* ]]; then
+    [[ -e $prev_link ]] && ln -s "$prev_link" "$ICONS/default" 2>/dev/null || true
+  elif [[ -e "$ICONS/$prev_link" ]]; then
+    # Relative symlink targets resolve against the icons directory, not CWD.
+    ln -s "$prev_link" "$ICONS/default" 2>/dev/null || true
+  fi
 fi
 
 say "удаляем тему, состояние и файлы плагина"
