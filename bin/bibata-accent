@@ -1137,7 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
                     # keeps the old cursor image until a shape change.
                     if original_cursor_visibility() != "true":
                         cursor_visibility("true")
-                        time.sleep(0.6)
+                        time.sleep(0.55)
                     else:
                         remaining = 0.55 - (time.monotonic() - started)
                         if remaining > 0:
