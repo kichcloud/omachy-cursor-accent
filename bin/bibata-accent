@@ -44,9 +44,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageChops
 except ImportError:  # fall back to one rsvg-convert call per size
-    Image = None
+    Image = ImageChops = None
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -87,6 +87,25 @@ FIXED_COLOURS = {
     "#96c865": "fill", "#4faddf": "fill",
 }
 
+# One compiled expression for every token. A single pass is essential: doing
+# sequential re.sub() calls rewrites colours we just inserted whenever a
+# palette colour happens to be another marker (e.g. accent #FF0000 is also
+# the shadow marker).
+_RECOLOR_RE = re.compile(
+    "|".join(
+        re.escape(token)
+        for token in (
+            MARKER_FILL,
+            MARKER_OUTLINE,
+            MARKER_SHADOW,
+            *FIXED_COLOURS,
+            'fill="black"',
+            'fill="white"',
+        )
+    ),
+    re.IGNORECASE,
+)
+
 DEFAULT_CONFIG = {
     "variant": "modern",       # modern | original
     "hand": "left",            # left | right
@@ -126,6 +145,13 @@ XSETTINGS_FIX_ID = "omarchy-bibata-accent/xsettings-cursor-refresh/v1"
 XSETTINGS_BIN = HOME / ".local" / "bin" / "xsettingsd"
 XSETTINGS_CONFIG = XDG_CONFIG / "xsettingsd" / "xsettingsd.conf"
 XSETTINGS_PID = STATE_DIR / "xsettingsd.pid"
+# Hyprland's cursor ticker runs about every 500 ms. We keep the pointer
+# hidden for this long so the ticker observes the already-installed theme.
+# Overridable for live testing: 0.55 restores the old conservative value.
+try:
+    CURSOR_REFRESH_WINDOW = float(os.environ.get("OMACHY_CURSOR_REFRESH_WINDOW", "0.12"))
+except ValueError:
+    CURSOR_REFRESH_WINDOW = 0.12
 
 def log(message: str) -> None:
     print(f"[bibata-accent] {message}", flush=True)
@@ -402,21 +428,25 @@ def ensure_source(config: dict) -> Path:
 
 
 def recolor_svg(text: str, colors: dict[str, str]) -> str:
-    replacements = (
-        (MARKER_FILL, colors["fill"]),
-        (MARKER_OUTLINE, colors["outline"]),
-        (MARKER_SHADOW, colors["shadow"]),
-    )
-    body = colors.get("body", colors["outline"])
-    foreground = colors.get("foreground", "#ffffff")
-    replacements += tuple((marker, colors.get(role, body)) for marker, role in FIXED_COLOURS.items())
-    replacements += (
-        ('fill="black"', f'fill="{body}"'),
-        ('fill="white"', f'fill="{foreground}"'),
-    )
-    for marker, colour in replacements:
-        text = re.sub(re.escape(marker), colour, text, flags=re.IGNORECASE)
-    return text
+    """Replace every Bibata marker exactly once, in a single pass.
+
+    Sequential substitutions corrupt the result when a palette colour is
+    itself another marker (a red accent collides with MARKER_SHADOW, a blue
+    accent with MARKER_OUTLINE), so all tokens are matched together and the
+    replacement is looked up by the matched text.
+    """
+    body = colors.get("body") or colors["outline"]
+    foreground = colors.get("foreground") or "#ffffff"
+    mapping = {
+        MARKER_FILL.lower(): colors["fill"],
+        MARKER_OUTLINE.lower(): colors["outline"],
+        MARKER_SHADOW.lower(): colors["shadow"],
+        'fill="black"': f'fill="{body}"',
+        'fill="white"': f'fill="{foreground}"',
+    }
+    for marker, role in FIXED_COLOURS.items():
+        mapping[marker.lower()] = colors.get(role) or body
+    return _RECOLOR_RE.sub(lambda match: mapping[match.group(0).lower()], text)
 
 
 def sample_frames(frames: list[Path], limit: int) -> list[Path]:
@@ -571,6 +601,15 @@ def decode_png(data: bytes) -> tuple[int, int, bytes]:
     return width, height, bytes(rows)
 
 
+def png_rgba(data: bytes) -> tuple[int, int, bytes]:
+    """Decode an rsvg PNG, preferring PIL's C decoder when it is available."""
+    if Image is not None:
+        with Image.open(io.BytesIO(data)) as image:
+            rgba = image.convert("RGBA")
+            return rgba.width, rgba.height, rgba.tobytes()
+    return decode_png(data)
+
+
 def render_svg(svg: Path, size: int, cache: dict) -> bytes:
     key = (str(svg), size)
     if key in cache:
@@ -594,7 +633,7 @@ def rasterize(frame: Path, size: int, cache: dict, base_size: int) -> tuple[int,
     if Image is not None:
         base = cache.get(str(frame))
         if base is None:
-            width, height, rgba = decode_png(render_svg(frame, base_size, {}))
+            width, height, rgba = png_rgba(render_svg(frame, base_size, {}))
             base = Image.frombytes("RGBA", (width, height), rgba)
             cache[str(frame)] = base
         result = (size, size, base.resize((size, size), Image.Resampling.LANCZOS).tobytes())
@@ -604,6 +643,36 @@ def rasterize(frame: Path, size: int, cache: dict, base_size: int) -> tuple[int,
     return result
 
 
+def premultiply(rgba: bytes) -> bytes:
+    """Convert straight RGBA to Xcursor's premultiplied ARGB byte order.
+
+    Xcursor stores premultiplied ARGB; on little-endian hosts that is B,G,R,A
+    in memory. PIL does the channel math in C; the loop is the no-PIL fallback.
+    """
+    if not rgba:
+        return b""
+    if ImageChops is not None:
+        image = Image.frombytes("RGBA", (len(rgba) // 4, 1), rgba)
+        red, green, blue, alpha = image.split()
+        return Image.merge(
+            "RGBA",
+            (
+                ImageChops.multiply(blue, alpha),
+                ImageChops.multiply(green, alpha),
+                ImageChops.multiply(red, alpha),
+                alpha,
+            ),
+        ).tobytes()
+    pixels = bytearray(len(rgba))
+    for offset in range(0, len(rgba), 4):
+        alpha = rgba[offset + 3]
+        pixels[offset] = rgba[offset + 2] * alpha // 255
+        pixels[offset + 1] = rgba[offset + 1] * alpha // 255
+        pixels[offset + 2] = rgba[offset] * alpha // 255
+        pixels[offset + 3] = alpha
+    return bytes(pixels)
+
+
 def write_xcursor(path: Path, images: list[dict]) -> None:
     """Write an Xcursor file: 16-byte header, TOC, then 36-byte image chunks."""
     header = struct.pack("<4sIII", XCURSOR_MAGIC, 16, XCURSOR_FILE_VERSION, len(images))
@@ -611,16 +680,7 @@ def write_xcursor(path: Path, images: list[dict]) -> None:
     chunks = bytearray()
     position = len(header) + 12 * len(images)
     for image in images:
-        rgba = image["rgba"]
-        pixels = bytearray(len(rgba))
-        # Xcursor expects premultiplied ARGB; on little-endian hosts the bytes
-        # are B,G,R,A.
-        for offset in range(0, len(rgba), 4):
-            alpha = rgba[offset + 3]
-            pixels[offset] = rgba[offset + 2] * alpha // 255
-            pixels[offset + 1] = rgba[offset + 1] * alpha // 255
-            pixels[offset + 2] = rgba[offset] * alpha // 255
-            pixels[offset + 3] = alpha
+        pixels = premultiply(image["rgba"])
         chunk = struct.pack(
             "<IIIIIIIII",
             36,
@@ -644,14 +704,23 @@ def build_xcursor(plan: list[dict], config: dict, stage: Path) -> None:
     cursor_dir.mkdir(parents=True, exist_ok=True)
     render_cache: dict = {}
     base_size = min(256, max(96, 2 * max(config["xcursor_sizes"])))
-    frames = {frame for cursor in plan for frame in cursor["frames"]}
+    # Hyprcursor receives every SVG frame, but the raster Xcursor uses at most
+    # animation_frames of them. Pick the frames first: rasterizing the rest is
+    # pure waste (about half of all rsvg-convert calls with the default config).
+    frame_sets = [
+        sample_frames(cursor["frames"], int(config["animation_frames"]))
+        if cursor["animated"]
+        else cursor["frames"]
+        for cursor in plan
+    ]
+    frames = {frame for cursor_frames in frame_sets for frame in cursor_frames}
     workers = min(8, max(2, os.cpu_count() or 2))
     if Image is not None:
         # One raster per shape, in parallel; the per-size images are just
         # in-memory rescales of it.
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for frame, (width, height, rgba) in pool.map(
-                lambda item: (item, decode_png(render_svg(item, base_size, {}))), frames
+                lambda item: (item, png_rgba(render_svg(item, base_size, {}))), frames
             ):
                 render_cache[str(frame)] = Image.frombytes("RGBA", (width, height), rgba)
     else:
@@ -661,14 +730,9 @@ def build_xcursor(plan: list[dict], config: dict, stage: Path) -> None:
                 lambda item: (item, decode_png(render_svg(item[0], item[1], {}))), jobs
             ):
                 render_cache[(str(frame), size)] = rgba
-    for cursor in plan:
+    for cursor, cursor_frames in zip(plan, frame_sets):
         images: list[dict] = []
         hx, hy = cursor["hotspot"]
-        cursor_frames = (
-            sample_frames(cursor["frames"], int(config["animation_frames"]))
-            if cursor["animated"]
-            else cursor["frames"]
-        )
         for size in config["xcursor_sizes"]:
             for frame in cursor_frames:
                 width, height, rgba = rasterize(frame, size, render_cache, base_size)
@@ -933,12 +997,19 @@ def apply_live(config: dict, theme: str) -> None:
     )
 
     if shutil.which("hyprctl"):
-        for key, value in (
+        env_pairs = (
             ("XCURSOR_THEME", theme),
             ("XCURSOR_PATH", cursor_path),
             ("XCURSOR_SIZE", str(size)),
-        ):
-            run(["hyprctl", "setenv", key, value], check=False, timeout=10)
+        )
+        # One hyprctl round trip instead of three. Fall back to separate
+        # calls if a path ever contains the batch separator.
+        if all(";" not in value for _, value in env_pairs):
+            batch = "; ".join(f"setenv {key} {value}" for key, value in env_pairs)
+            run(["hyprctl", "--batch", batch], check=False, timeout=10)
+        else:
+            for key, value in env_pairs:
+                run(["hyprctl", "setenv", key, value], check=False, timeout=10)
         # A same-size setcursor does not always redraw the visible pointer
         # (Hyprland issue #6350); nudge the size once.
         run(["hyprctl", "setcursor", theme, str(max(16, size - 1))], check=False, timeout=10)
@@ -1137,9 +1208,9 @@ def main(argv: list[str] | None = None) -> int:
                     # keeps the old cursor image until a shape change.
                     if original_cursor_visibility() != "true":
                         cursor_visibility("true")
-                        time.sleep(0.55)
+                        time.sleep(CURSOR_REFRESH_WINDOW)
                     else:
-                        remaining = 0.55 - (time.monotonic() - started)
+                        remaining = CURSOR_REFRESH_WINDOW - (time.monotonic() - started)
                         if remaining > 0:
                             time.sleep(remaining)
                     apply_live(config, read_state().get("theme", THEME_NAME))

@@ -85,6 +85,22 @@ class ColourTests(unittest.TestCase):
         self.assertIn('fill="#778899"', result)
         self.assertNotIn("00ff00", result.lower())
 
+    def test_recolour_does_not_cascade_into_inserted_colours(self) -> None:
+        # A palette colour that is itself a marker used to be overwritten by a
+        # later sequential substitution: red accent became the shadow colour.
+        for accent, expected in (("#ff0000", "#FF0000"), ("#0000ff", "#0000FF")):
+            colors = {
+                "accent": accent,
+                "dark_background": "#101010",
+                "darker_background": "#000000",
+                "background": "#181818",
+                "foreground": "#ffffff",
+                "light_foreground": "#ffffff",
+            }
+            palette = ba.full_palette(colors, dict(ba.DEFAULT_CONFIG))
+            result = ba.recolor_svg('<path fill="#00FF00"/>', palette)
+            self.assertIn(f'fill="{expected}"', result)
+
 
 class ImageFormatTests(unittest.TestCase):
     def test_decode_png_filters(self) -> None:
@@ -152,6 +168,50 @@ class ImageFormatTests(unittest.TestCase):
         sampled = ba.sample_frames(frames, 3)
         self.assertEqual([p.name for p in sampled], ["f00.svg", "f04.svg", "f09.svg"])
         self.assertEqual(ba.sample_frames(frames, 50), frames)
+
+    def test_build_xcursor_rasterizes_only_sampled_frames(self) -> None:
+        # Hyprcursor needs every frame, but the raster Xcursor only uses
+        # animation_frames of them. Rendering the rest wastes rsvg-convert calls.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frames = [root / f"f{i}.svg" for i in range(5)]
+            for frame in frames:
+                frame.write_text("<svg/>", encoding="utf-8")
+            plan = [{
+                "name": "wait",
+                "frames": frames,
+                "hotspot": (128, 128),
+                "delay": 40,
+                "animated": True,
+                "symlinks": [],
+            }]
+            config = dict(ba.DEFAULT_CONFIG)
+            config["xcursor_sizes"] = [24]
+            config["animation_frames"] = 2
+            stage = root / "stage"
+            stage.mkdir()
+            rendered: list[tuple[Path, int]] = []
+            base_size = 96
+
+            def fake_render(svg: Path, size: int, cache: dict) -> bytes:
+                rendered.append((svg, size))
+                return b"not-a-real-png"
+
+            def fake_decode(data: bytes) -> tuple[int, int, bytes]:
+                return base_size, base_size, bytes([0, 0, 0, 255]) * (base_size * base_size)
+
+            original = (ba.render_svg, ba.decode_png, ba.png_rgba)
+            ba.render_svg = fake_render
+            ba.decode_png = fake_decode
+            ba.png_rgba = fake_decode
+            try:
+                ba.build_xcursor(plan, config, stage)
+            finally:
+                ba.render_svg, ba.decode_png, ba.png_rgba = original
+
+            self.assertEqual(len(rendered), 2)
+            self.assertEqual({size for _, size in rendered}, {base_size})
+            self.assertTrue((stage / "cursors" / "wait").is_file())
 
 
 class SourceTests(unittest.TestCase):
