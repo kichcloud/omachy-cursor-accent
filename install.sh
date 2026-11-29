@@ -27,6 +27,9 @@ install -m 755 "$SRC/bin/bibata-accent" "$SRC/bin/omachy-cursor-setup" "$SRC/bin
 install -m 644 "$SRC/manifest.json" "$SRC/README.md" "$SRC/Service.qml" "$PLUGIN/"
 install -m 755 "$SRC/assets/omachy-cursor-cleanup" "$PLUGIN/assets/"
 install -m 755 "$SRC/hook/theme-set" "$PLUGIN/hook/theme-set"
+rm -rf "$PLUGIN/omachy_cursor_accent"
+cp -R "$SRC/omachy_cursor_accent" "$PLUGIN/"
+find "$PLUGIN/omachy_cursor_accent" -type d -name __pycache__ -prune -exec rm -rf {} +
 [[ -f $PLUGIN/config.toml ]] || install -m 644 "$SRC/config.toml" "$PLUGIN/config.toml"
 
 "$PLUGIN/bin/omachy-cursor-setup" --verbose

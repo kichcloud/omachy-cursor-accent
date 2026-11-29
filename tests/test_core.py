@@ -218,14 +218,14 @@ class ImageFormatTests(unittest.TestCase):
             def fake_decode(data: bytes) -> tuple[int, int, bytes]:
                 return base_size, base_size, bytes([0, 0, 0, 255]) * (base_size * base_size)
 
-            original = (ba.render_svg, ba.decode_png, ba.png_rgba)
-            ba.render_svg = fake_render
-            ba.decode_png = fake_decode
-            ba.png_rgba = fake_decode
+            original = (ba.raster.render_svg, ba.raster.decode_png, ba.raster.png_rgba)
+            ba.raster.render_svg = fake_render
+            ba.raster.decode_png = fake_decode
+            ba.raster.png_rgba = fake_decode
             try:
                 ba.build_xcursor(plan, config, stage)
             finally:
-                ba.render_svg, ba.decode_png, ba.png_rgba = original
+                ba.raster.render_svg, ba.raster.decode_png, ba.raster.png_rgba = original
 
             self.assertEqual(len(rendered), 2)
             self.assertEqual({size for _, size in rendered}, {base_size})
@@ -278,13 +278,13 @@ class SourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.toml"
             path.write_text("xcursor_sizes = [24]\n", encoding="utf-8")
-            original = ba.CONFIG_PATH
-            ba.CONFIG_PATH = path
+            original = ba.config.CONFIG_PATH
+            ba.config.CONFIG_PATH = path
             try:
                 with mock.patch.dict(os.environ, {"XCURSOR_SIZE": "64"}):
                     config = ba.load_config()
             finally:
-                ba.CONFIG_PATH = original
+                ba.config.CONFIG_PATH = original
         self.assertEqual(config["size"], 64)
         self.assertIn(64, config["xcursor_sizes"])
 
@@ -296,16 +296,16 @@ class SourceTests(unittest.TestCase):
             default.mkdir(parents=True)
             stage = root / "stage"
             (stage / "cursors").mkdir(parents=True)
-            original = (ba.ICON_DIR, ba.DEFAULT_LINK)
-            ba.ICON_DIR = icons / ba.THEME_NAME
-            ba.DEFAULT_LINK = default
+            original = (ba.state.ICON_DIR, ba.state.DEFAULT_LINK)
+            ba.state.ICON_DIR = icons / ba.THEME_NAME
+            ba.state.DEFAULT_LINK = default
             try:
                 previous = ba.install_theme(stage)
                 self.assertEqual(previous["kind"], "dir")
                 self.assertIsNone(previous["target"])
                 self.assertTrue(default.is_symlink())
             finally:
-                ba.ICON_DIR, ba.DEFAULT_LINK = original
+                ba.state.ICON_DIR, ba.state.DEFAULT_LINK = original
 
 
 class HyprModuleTests(unittest.TestCase):
@@ -340,7 +340,11 @@ class PinnedFixTests(unittest.TestCase):
     """
 
     def test_xsettings_fix_is_pinned(self) -> None:
-        source = SCRIPT.read_text(encoding="utf-8")
+        # The implementation is split across modules; the guard checks all of them.
+        source = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in [SCRIPT, *sorted((ROOT / "omachy_cursor_accent").glob("*.py"))]
+        )
         self.assertIn("XSETTINGS_FIX_ID", source)
         self.assertIn("Gtk/CursorThemeName", source)
         self.assertIn("signal.SIGHUP", source)
