@@ -57,7 +57,8 @@ fi
 rm -f "$HOME_DIR/.config/omarchy/hooks/theme-set.d/zz-bibata-accent" \
       "$HOME_DIR/.config/hypr/bibata-accent.lua" \
       "$HOME_DIR/.config/environment.d/99-bibata-accent.conf" \
-      "$HOME_DIR/.config/xsettingsd/xsettingsd.conf"
+      "$HOME_DIR/.config/xsettingsd/xsettingsd.conf" \
+      "$HOME_DIR/.local/bin/xsettingsd"
 
 say "останавливаем XSETTINGS"
 if [[ -f $STATE/xsettingsd.pid ]]; then
@@ -71,6 +72,8 @@ if command -v gsettings >/dev/null 2>&1; then
   # используем штатную тему вместо несуществующей.
   theme="$prev_theme"
   [[ -n $theme ]] || theme="Adwaita"
+  # Никогда не оставляем GSettings на нашей теме: её каталог сейчас будет удалён.
+  [[ $theme == Bibata-Accent* ]] && theme="Adwaita"
   if [[ $theme != default && $theme != Adwaita ]] &&
      ! compgen -G "$HOME_DIR/.local/share/icons/$theme" >/dev/null &&
      [[ ! -d /usr/share/icons/$theme ]]; then
