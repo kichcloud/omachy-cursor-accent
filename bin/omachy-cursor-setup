@@ -21,7 +21,7 @@ if command -v xsettingsd >/dev/null 2>&1; then
     ln -s "$system_xs" "$HOME/.local/bin/xsettingsd" 2>/dev/null || true
   fi
 elif [[ ! -x $HOME/.local/bin/xsettingsd ]]; then
-  version="$(pacman -Si xsettingsd 2>/dev/null | awk '/^Version/{print $3}')"
+  version="$(LC_ALL=C pacman -Si xsettingsd 2>/dev/null | awk '/^Version/{print $3}')"
   mirror="$(grep -m1 '^Server = ' /etc/pacman.d/mirrorlist 2>/dev/null | sed 's/^Server = //; s|\$repo|extra|; s|\$arch|x86_64|')"
   if [[ -n $version && -n $mirror ]]; then
     tmp="$(mktemp -d)"
