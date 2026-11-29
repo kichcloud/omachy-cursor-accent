@@ -73,19 +73,6 @@ if ! cmp -s "$SRC/hook/theme-set" "$HOOK" 2>/dev/null; then
   install -m 755 "$SRC/hook/theme-set" "$HOOK"
 fi
 
-# Hyprland module registration. The helper removes any old/duplicate blocks
-# first and writes exactly one; flock prevents a race between the shell
-# service and a manual install.
-if command -v hyprctl >/dev/null 2>&1; then
-  [[ -f $LUAFILE ]] || touch "$LUAFILE"
-  lock="$LOG_DIR/hypr-config.lock"
-  if flock -x "$lock" python3 "$SRC/bin/register-hypr-module.py" "$LUAFILE" >/dev/null 2>&1; then
-    log "registered Hyprland module"
-  else
-    log "failed to register Hyprland module"
-  fi
-fi
-
 # Publish the session variables into an already running user session.
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user import-environment XCURSOR_THEME XCURSOR_PATH XCURSOR_SIZE >/dev/null 2>&1 || true
@@ -96,5 +83,22 @@ if [[ ${1:-} == --verbose ]]; then
   "$SRC/bin/bibata-accent" apply --if-changed --verbose >>"$LOG" 2>&1 || log "apply failed"
 else
   "$SRC/bin/bibata-accent" apply --if-changed >>"$LOG" 2>&1 || log "apply failed"
+fi
+
+# Если модуль отсутствует (например, его удалили вручную), полный apply
+# восстановит его. Регистрация в hyprland.lua делается только после этого:
+# иначе config.reloaded увидит require несуществующего модуля.
+if [[ ! -f $HOME/.config/hypr/bibata-accent.lua || ! -f $HOME/.config/environment.d/99-bibata-accent.conf ]]; then
+  "$SRC/bin/bibata-accent" apply --verbose >>"$LOG" 2>&1 || log "failed to recreate session files"
+fi
+
+if command -v hyprctl >/dev/null 2>&1 && [[ -f $HOME/.config/hypr/bibata-accent.lua ]]; then
+  [[ -f $LUAFILE ]] || touch "$LUAFILE"
+  lock="$LOG_DIR/hypr-config.lock"
+  if flock -x "$lock" python3 "$SRC/bin/register-hypr-module.py" "$LUAFILE" >/dev/null 2>&1; then
+    log "registered Hyprland module"
+  else
+    log "failed to register Hyprland module"
+  fi
 fi
 log "setup completed"

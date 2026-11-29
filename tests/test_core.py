@@ -240,6 +240,9 @@ class PinnedFixTests(unittest.TestCase):
         self.assertIn("omachy-cursor-setup", installer)
         self.assertIn('"service": "Service.qml"', (ROOT / "manifest.json").read_text(encoding="utf-8"))
         self.assertIn("omachy-cursor-cleanup.path", setup)
+        # Регистрация require должна идти после apply: иначе shell может
+        # перезагрузить конфиг раньше, чем появится Lua-модуль.
+        self.assertLess(setup.index("apply --if-changed"), setup.rindex("register-hypr-module.py"))
         self.assertTrue((ROOT / "assets" / "omachy-cursor-cleanup").is_file())
         cleanup = (ROOT / "assets" / "omachy-cursor-cleanup").read_text(encoding="utf-8")
         self.assertIn("gsettings reset", cleanup)
