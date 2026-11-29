@@ -6,6 +6,20 @@ Bibata-курсор в цвете активной темы Omarchy. Один и
 
 ## Установка
 
+Рекомендуемый способ — через систему плагинов Omarchy:
+
+```bash
+omarchy plugin add https://github.com/kichcloud/omachy-cursor-accent.git --enable --yes
+```
+
+Omarchy клонирует репозиторий в `~/.config/omarchy/plugins/bibata-accent`,
+проверит манифест и включит плагин. При загрузке shell service-компонент
+`Service.qml` вызовет идемпотентный `bin/omachy-cursor-setup`: поставит хук
+смены темы, зарегистрирует Lua-модуль, подготовит `xsettingsd` и соберёт курсор.
+Повторные запуски ничего не меняют.
+
+Ручной вариант (тот же setup без shell-сервиса):
+
 ```bash
 git clone https://github.com/kichcloud/omachy-cursor-accent.git
 cd omachy-cursor-accent

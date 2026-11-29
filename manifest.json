@@ -1,13 +1,14 @@
 {
   "schemaVersion": 1,
-  "id": "omachy-cursor-accent",
+  "id": "bibata-accent",
   "name": "Omachy Cursor Accent",
   "version": "1.0.0",
   "author": "kichcloud",
   "license": "MIT",
   "description": "Bibata cursor tinted with the active Omarchy accent; one theme for Wayland and X11 applications.",
-  "kinds": ["system"],
+  "kinds": ["system", "service"],
   "entryPoints": {
-    "script": "bin/bibata-accent"
+    "script": "bin/bibata-accent",
+    "service": "Service.qml"
   }
 }

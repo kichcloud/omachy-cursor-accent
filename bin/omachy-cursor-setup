@@ -1,0 +1,66 @@
+#!/bin/bash
+# Idempotent structural setup for Omachy Cursor Accent.
+# Called by the Omarchy shell service and by install.sh. Only touches user paths.
+set -uo pipefail
+
+SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+HOOK="$HOME/.config/omarchy/hooks/theme-set.d/zz-bibata-accent"
+LUAFILE="$HOME/.config/hypr/hyprland.lua"
+LOG_DIR="$HOME/.local/state/omarchy-bibata-accent"
+LOG="$LOG_DIR/setup.log"
+mkdir -p "$LOG_DIR"
+
+log() { printf '[omachy-cursor-setup] %s\n' "$*" >>"$LOG"; }
+
+# XSETTINGS is needed for the Steam fix. Never require sudo: use a system
+# binary if present, otherwise a user-local copy from the Arch mirror.
+mkdir -p "$HOME/.local/bin"
+if command -v xsettingsd >/dev/null 2>&1; then
+  system_xs="$(command -v xsettingsd)"
+  if [[ $system_xs != "$HOME/.local/bin/xsettingsd" && ! -e $HOME/.local/bin/xsettingsd ]]; then
+    ln -s "$system_xs" "$HOME/.local/bin/xsettingsd" 2>/dev/null || true
+  fi
+elif [[ ! -x $HOME/.local/bin/xsettingsd ]]; then
+  version="$(pacman -Si xsettingsd 2>/dev/null | awk '/^Version/{print $3}')"
+  mirror="$(grep -m1 '^Server = ' /etc/pacman.d/mirrorlist 2>/dev/null | sed 's/^Server = //; s|\$repo|extra|; s|\$arch|x86_64|')"
+  if [[ -n $version && -n $mirror ]]; then
+    tmp="$(mktemp -d)"
+    if curl -fsSL --max-time 60 -o "$tmp/xsettingsd.pkg.tar.zst" \
+      "${mirror%/}/xsettingsd-${version}-x86_64.pkg.tar.zst"; then
+      (cd "$tmp" && (tar --zstd -xf xsettingsd.pkg.tar.zst 2>/dev/null || bsdtar -xf xsettingsd.pkg.tar.zst)) &&
+        install -m 755 "$tmp/usr/bin/xsettingsd" "$HOME/.local/bin/xsettingsd" || true
+    fi
+    rm -rf "$tmp"
+  fi
+fi
+[[ -x $HOME/.local/bin/xsettingsd ]] || log "xsettingsd unavailable; Steam may keep a cached cursor"
+
+# Theme-set hook.
+mkdir -p "$(dirname "$HOOK")"
+if ! cmp -s "$SRC/hook/theme-set" "$HOOK" 2>/dev/null; then
+  install -m 755 "$SRC/hook/theme-set" "$HOOK"
+fi
+
+# Hyprland module registration (one marked line, added once).
+if command -v hyprctl >/dev/null 2>&1; then
+  [[ -f $LUAFILE ]] || touch "$LUAFILE"
+  if ! grep -Fq 'require("hypr.bibata-accent")' "$LUAFILE"; then
+    cp -p "$LUAFILE" "${LUAFILE}.bak.$(date +%s)" 2>/dev/null || true
+    printf '\n%s\nrequire("hypr.bibata-accent")\n%s\n' \
+      '-- >>> omarchy-bibata-accent >>>' '-- <<< omarchy-bibata-accent <<<' >>"$LUAFILE"
+    log "registered Hyprland module"
+  fi
+fi
+
+# Publish the session variables into an already running user session.
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user import-environment XCURSOR_THEME XCURSOR_PATH XCURSOR_SIZE >/dev/null 2>&1 || true
+fi
+
+# Build/apply only when colours or config actually changed.
+if [[ ${1:-} == --verbose ]]; then
+  "$SRC/bin/bibata-accent" apply --if-changed --verbose >>"$LOG" 2>&1 || log "apply failed"
+else
+  "$SRC/bin/bibata-accent" apply --if-changed >>"$LOG" 2>&1 || log "apply failed"
+fi
+log "setup completed"
