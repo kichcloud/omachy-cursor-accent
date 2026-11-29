@@ -332,6 +332,27 @@ class HyprModuleTests(unittest.TestCase):
             self.assertNotIn("hypr.bibata-accent", path.read_text(encoding="utf-8"))
 
 
+class ModuleSmokeTests(unittest.TestCase):
+    """Catch missing module imports that only surface at runtime."""
+
+    def test_session_parses_cursor_visibility(self) -> None:
+        class Result:
+            stdout = "cursor:invisible = bool: false\n"
+            stderr = ""
+            returncode = 0
+
+        original = ba.session.run
+        ba.session.run = lambda *args, **kwargs: Result()
+        try:
+            self.assertEqual(ba.original_cursor_visibility(), "false")
+        finally:
+            ba.session.run = original
+
+    def test_source_can_replace_downloaded_tree(self) -> None:
+        # ensure_source() reaches os.replace only on a fresh download.
+        self.assertTrue(callable(ba.source.os.replace))
+
+
 class PinnedFixTests(unittest.TestCase):
     """Guard the Steam XSETTINGS fix against accidental removal.
 
