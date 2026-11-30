@@ -1,0 +1,13 @@
+#!/bin/bash
+# Installed as ~/.config/omarchy/hooks/post-boot.d/zz-bibata-accent.
+# @BIBATA_ACCENT_BIN@ is substituted by bin/omachy-cursor-setup at install time.
+set -u
+
+BIN="@BIBATA_ACCENT_BIN@"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-bibata-accent"
+mkdir -p "$STATE"
+
+# --refresh toggles the public A/B alias and re-publishes the cursor without
+# rebuilding. This runs ~2 s after Hyprland is ready, unlike config.reloaded,
+# which can fire before the user Lua modules are loaded.
+"$BIN" apply --refresh >>"$STATE/bibata-accent.log" 2>&1 || true

@@ -79,7 +79,7 @@ DEFAULT_CONFIG = {
     "outline": "dark_background",
     "shadow": "darker_background",
     "source_dir": "",          # optional local Bibata source tree
-    "hyprcursor": True,        # build the native Wayland half too
+    "hyprcursor": False,       # native .hlc files can crash Hyprland at boot; Xcursor is the safe fallback
 }
 
 HOME = Path(os.environ.get("HOME", str(Path.home())))
@@ -124,7 +124,12 @@ def log(message: str) -> None:
 
 
 def run(
-    cmd: list[str], *, check: bool = True, timeout: int = 30, text: bool = True
+    cmd: list[str],
+    *,
+    check: bool = True,
+    timeout: int = 30,
+    text: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a command without a shell; every argument stays literal."""
     return subprocess.run(
@@ -134,4 +139,5 @@ def run(
         text=text,
         check=check,
         timeout=timeout,
+        env=env,
     )

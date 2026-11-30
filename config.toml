@@ -32,4 +32,4 @@ source_dir = ""
 
 # Build ~/.local/share/icons/Bibata-Accent/hyprcursors as well. Needs
 # hyprcursor-util; when it is missing the plugin falls back to Xcursor.
-hyprcursor = true
+hyprcursor = false

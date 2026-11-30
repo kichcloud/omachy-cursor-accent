@@ -17,6 +17,7 @@ from .common import (
     HYPR_LUA,
     LOG_PATH,
     PLUGIN_DIR,
+    THEME_NAME,
     XDG_DATA,
     XSETTINGS_BIN,
     XSETTINGS_CONFIG,
@@ -107,8 +108,11 @@ def apply_live(config: dict, theme: str) -> None:
     )
 
     if shutil.which("hyprctl"):
+        # Publish the real theme name, not the A/B alias: uwsm captures the
+        # compositor environment at logout and feeds it to the next boot,
+        # where an alias with no loaded config crashes setCursorFromName().
         env_pairs = (
-            ("XCURSOR_THEME", theme),
+            ("XCURSOR_THEME", THEME_NAME),
             ("XCURSOR_PATH", cursor_path),
             ("XCURSOR_SIZE", str(size)),
         )
@@ -120,15 +124,26 @@ def apply_live(config: dict, theme: str) -> None:
         else:
             for key, value in env_pairs:
                 run(["hyprctl", "setenv", key, value], check=False, timeout=10)
+        # We no longer ship native .hlc files. Force the Xcursor fallback so
+        # setCursorFromName() cannot fail on a missing hyprcursor theme.
+        run(["hyprctl", "keyword", "cursor:enable_hyprcursor", "false"], check=False, timeout=10)
+        # GSettings carries the A/B alias for the Steam cache-busting fix, but
+        # Hyprland must keep using the real name from setcursor: with sync
+        # enabled it would re-apply the alias and fall back to the stock cursor.
+        run(["hyprctl", "keyword", "cursor:sync_gsettings_theme", "false"], check=False, timeout=10)
+        # Use the real theme directory, not the A/B alias: the aliases exist
+        # for GSettings/XSETTINGS cache busting, but their manifest still says
+        # `name = Bibata-Accent`, and resolving a symlinked alias at compositor
+        # startup can leave Hyprland with a null cursor surface.
         # A same-size setcursor does not always redraw the visible pointer
         # (Hyprland issue #6350); nudge the size once.
-        run(["hyprctl", "setcursor", theme, str(max(16, size - 1))], check=False, timeout=10)
+        run(["hyprctl", "setcursor", THEME_NAME, str(max(16, size - 1))], check=False, timeout=10)
         time.sleep(0.08)
-        result = run(["hyprctl", "setcursor", theme, str(size)], check=False, timeout=10)
+        result = run(["hyprctl", "setcursor", THEME_NAME, str(size)], check=False, timeout=10)
         if result.returncode != 0:
             log(f"warning: hyprctl setcursor: {result.stderr.strip()}")
         else:
-            log(f"Wayland: hyprctl setcursor {theme} {size}")
+            log(f"Wayland: hyprctl setcursor {THEME_NAME} {size}")
 
     if shutil.which("dbus-update-activation-environment"):
         run(
@@ -141,6 +156,7 @@ def apply_live(config: dict, theme: str) -> None:
             ],
             check=False,
             timeout=10,
+            env={**os.environ, "XCURSOR_THEME": THEME_NAME},
         )
 
     if shutil.which("gsettings"):
@@ -160,9 +176,13 @@ def apply_live(config: dict, theme: str) -> None:
     if shutil.which("xsetroot") and os.environ.get("DISPLAY"):
         run(["xsetroot", "-cursor_name", "left_ptr"], check=False, timeout=10)
 
+    # environment.d is inherited by the compositor before the user config and
+    # our Lua module load. Publish the REAL theme name so Omarchy's
+    # startup-cursor.lua never falls back to the A/B alias stored in GSettings
+    # (resolving that alias with no config loaded crashes Hyprland).
     env_text = (
-        "# Managed by omarchy-bibata-accent; edits are overwritten on rebuild.\n"
-        f"XCURSOR_THEME={theme}\n"
+        "# Managed by omachy-cursor-accent; edits are overwritten on rebuild.\n"
+        f"XCURSOR_THEME={THEME_NAME}\n"
         f"XCURSOR_PATH={cursor_path}\n"
         f"XCURSOR_SIZE={size}\n"
     )
@@ -173,21 +193,27 @@ def apply_live(config: dict, theme: str) -> None:
     # Omarchy calls theme-set hooks only at the end of a detached retint
     # chain. A Hyprland config reload happens right after the theme is staged,
     # so react to it here and recolour the cursor without that wait.
-    command = shlex.quote(str(PLUGIN_DIR / "bin" / "bibata-accent")) + " apply --if-changed"
+    # --if-changed exits early on an unchanged signature, so the compositor
+    # keeps its default cursor after a fresh boot even though GSettings/XSETTINGS
+    # already point at our theme. --refresh toggles the alias and re-publishes
+    # the cursor without rebuilding the theme.
+    command = shlex.quote(str(PLUGIN_DIR / "bin" / "bibata-accent")) + " apply --refresh"
     lua = (
         "-- Managed by omarchy-bibata-accent; edits are overwritten on rebuild.\n"
-        f'hl.env("XCURSOR_THEME", "{theme}")\n'
+        f'hl.env("XCURSOR_THEME", "{THEME_NAME}")\n'
         f'hl.env("XCURSOR_PATH", "{cursor_path}")\n'
         f'hl.env("XCURSOR_SIZE", "{size}")\n'
+        "hl.config({ cursor = { enable_hyprcursor = false, sync_gsettings_theme = false } })\n"
         "\n"
-        "if not omarchy_bibata_accent_listening then\n"
-        "  omarchy_bibata_accent_listening = true\n"
-        "  hl.on('config.reloaded', function()\n"
-        "    hl.timer(function()\n"
-        f"      hl.exec_cmd({json.dumps(command)})\n"
-        "    end, { timeout = 400, type = 'oneshot' })\n"
-        "  end)\n"
-        "end\n"
+        # Omarchy clears the hypr.* Lua module cache on every config reload.
+        # A global "already listening" flag survives that reload, so it would
+        # silently prevent re-registration here. Register unconditionally when
+        # this module is (re-)required.
+        "hl.on('config.reloaded', function()\n"
+        "  hl.timer(function()\n"
+        f"    hl.exec_cmd({json.dumps(command)})\n"
+        "  end, { timeout = 400, type = 'oneshot' })\n"
+        "end)\n"
     )
     HYPR_LUA.parent.mkdir(parents=True, exist_ok=True)
     if not HYPR_LUA.is_file() or HYPR_LUA.read_text(encoding="utf-8") != lua:

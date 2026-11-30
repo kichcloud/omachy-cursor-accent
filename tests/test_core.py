@@ -353,6 +353,87 @@ class ModuleSmokeTests(unittest.TestCase):
         self.assertTrue(callable(ba.source.os.replace))
 
 
+class SessionTests(unittest.TestCase):
+    def test_apply_live_avoids_boot_cursor_alias(self) -> None:
+        # environment.d is inherited before the user config loads. Publishing
+        # the A/B alias there made a cold Hyprland start crash in
+        # setCursorFromName(); setcursor must also use the real theme name.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_conf = root / "env.conf"
+            hypr_lua = root / "hypr.lua"
+            calls: list[tuple[list[str], dict]] = []
+
+            class Result:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+
+            original = (
+                ba.session.run,
+                ba.session.shutil.which,
+                ba.session.ENV_CONF,
+                ba.session.HYPR_LUA,
+                ba.session.XSETTINGS_BIN,
+                ba.session.XDG_DATA,
+            )
+            ba.session.run = lambda cmd, **kwargs: (calls.append((cmd, kwargs)), Result())[1]
+            ba.session.shutil.which = lambda name: (
+                f"/usr/bin/{name}" if name in ("hyprctl", "dbus-update-activation-environment") else None
+            )
+            ba.session.ENV_CONF = env_conf
+            ba.session.HYPR_LUA = hypr_lua
+            ba.session.XSETTINGS_BIN = root / "no-xsettingsd"
+            ba.session.XDG_DATA = root
+            try:
+                ba.apply_live(dict(ba.DEFAULT_CONFIG), ba.THEME_ALIASES[0])
+            finally:
+                (
+                    ba.session.run,
+                    ba.session.shutil.which,
+                    ba.session.ENV_CONF,
+                    ba.session.HYPR_LUA,
+                    ba.session.XSETTINGS_BIN,
+                    ba.session.XDG_DATA,
+                ) = original
+
+            text = env_conf.read_text(encoding="utf-8")
+            self.assertIn(f"XCURSOR_THEME={ba.THEME_NAME}", text)
+            self.assertNotIn(f"XCURSOR_THEME={ba.THEME_ALIASES[0]}", text)
+            self.assertNotIn(f"XCURSOR_THEME={ba.THEME_ALIASES[1]}", text)
+            self.assertIn("XCURSOR_PATH=", text)
+            commands = [cmd for cmd, _ in calls]
+            setcursor = [c for c in commands if len(c) > 2 and c[1] == "setcursor"]
+            self.assertTrue(setcursor)
+            self.assertTrue(all(c[2] == ba.THEME_NAME for c in setcursor))
+            # uwsm captures the compositor environment and re-injects it at
+            # the next boot, so no alias may leak into it via setenv/dbus/Lua.
+            batches = [c for c in commands if len(c) > 2 and c[1] == "--batch"]
+            self.assertTrue(batches)
+            self.assertIn(f"setenv XCURSOR_THEME {ba.THEME_NAME}", batches[0][2])
+            dbus = [kw for cmd, kw in calls if cmd and cmd[0] == "dbus-update-activation-environment"]
+            self.assertTrue(dbus)
+            self.assertEqual(dbus[0]["env"]["XCURSOR_THEME"], ba.THEME_NAME)
+            lua_text = hypr_lua.read_text()
+            self.assertIn(f'hl.env("XCURSOR_THEME", "{ba.THEME_NAME}")', lua_text)
+            # A cold boot has an unchanged signature, so --if-changed would
+            # skip setcursor and leave the compositor's default cursor.
+            self.assertIn("apply --refresh", lua_text)
+            self.assertNotIn("apply --if-changed", lua_text)
+            # No .hlc files are shipped, so Hyprland must use the Xcursor path.
+            self.assertIn("enable_hyprcursor = false", lua_text)
+            self.assertIn("sync_gsettings_theme = false", lua_text)
+            self.assertIn(
+                ["hyprctl", "keyword", "cursor:enable_hyprcursor", "false"], commands
+            )
+            self.assertIn(
+                ["hyprctl", "keyword", "cursor:sync_gsettings_theme", "false"], commands
+            )
+            # Omarchy clears the Lua module cache on reload; a stale global
+            # guard would stop the handler from being registered again.
+            self.assertNotIn("omarchy_bibata_accent_listening", lua_text)
+
+
 class PinnedFixTests(unittest.TestCase):
     """Guard the Steam XSETTINGS fix against accidental removal.
 
@@ -380,11 +461,17 @@ class PinnedFixTests(unittest.TestCase):
         self.assertIn("omachy-cursor-setup", installer)
         self.assertIn('"service": "Service.qml"', (ROOT / "manifest.json").read_text(encoding="utf-8"))
         self.assertIn("omachy-cursor-cleanup.path", setup)
+        # The compositor must not inherit the cursor alias at boot.
+        self.assertNotIn("import-environment XCURSOR_THEME", setup)
+        # config.reloaded can fire before bottom-loaded Lua modules register,
+        # so the cursor is also applied from Omarchy's post-boot hook.
+        self.assertIn("post-boot.d/zz-bibata-accent", setup)
         # Регистрация require должна идти после apply: иначе shell может
         # перезагрузить конфиг раньше, чем появится Lua-модуль.
         self.assertLess(setup.index("apply --if-changed"), setup.rindex("register-hypr-module.py"))
         self.assertTrue((ROOT / "assets" / "omachy-cursor-cleanup").is_file())
         cleanup = (ROOT / "assets" / "omachy-cursor-cleanup").read_text(encoding="utf-8")
+        self.assertIn("post-boot.d/zz-bibata-accent", cleanup)
         self.assertIn("gsettings reset", cleanup)
         self.assertIn("sleep 1", cleanup)
         # The downloader must verify Arch signatures, not just HTTP 200.

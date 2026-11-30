@@ -5,6 +5,7 @@ set -uo pipefail
 
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 HOOK="$HOME/.config/omarchy/hooks/theme-set.d/zz-bibata-accent"
+POST_BOOT_HOOK="$HOME/.config/omarchy/hooks/post-boot.d/zz-bibata-accent"
 LUAFILE="$HOME/.config/hypr/hyprland.lua"
 LOG_DIR="$HOME/.local/state/omarchy-bibata-accent"
 LOG="$LOG_DIR/setup.log"
@@ -117,9 +118,22 @@ if ! cmp -s "$hook_tmp" "$HOOK" 2>/dev/null; then
 fi
 rm -f "$hook_tmp"
 
+# Omarchy runs post-boot hooks a couple of seconds after the compositor is up.
+# That is the reliable place to apply the cursor: config.reloaded may fire
+# before the user modules at the bottom of hyprland.lua are loaded.
+mkdir -p "$(dirname "$POST_BOOT_HOOK")"
+hook_tmp="$(mktemp)"
+sed "s|@BIBATA_ACCENT_BIN@|$SRC/bin/bibata-accent|" "$SRC/assets/post-boot" >"$hook_tmp"
+if ! cmp -s "$hook_tmp" "$POST_BOOT_HOOK" 2>/dev/null; then
+  install -m 755 "$hook_tmp" "$POST_BOOT_HOOK"
+fi
+rm -f "$hook_tmp"
+
 # Publish the session variables into an already running user session.
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user import-environment XCURSOR_THEME XCURSOR_PATH XCURSOR_SIZE >/dev/null 2>&1 || true
+  # Do not import XCURSOR_THEME into the user manager: it would be inherited
+  # by the next compositor start before the config/Lua module are loaded.
+  systemctl --user import-environment XCURSOR_PATH XCURSOR_SIZE >/dev/null 2>&1 || true
 fi
 
 # Build/apply only when colours or config actually changed.

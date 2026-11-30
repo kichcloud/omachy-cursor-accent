@@ -58,6 +58,7 @@ if [[ -f $HOME_DIR/.config/hypr/hyprland.lua && -f $helper ]] && command -v pyth
   flock -x "$lock" python3 "$helper" "$HOME_DIR/.config/hypr/hyprland.lua" --remove >/dev/null 2>&1 || true
 fi
 rm -f "$HOME_DIR/.config/omarchy/hooks/theme-set.d/zz-bibata-accent" \
+      "$HOME_DIR/.config/omarchy/hooks/post-boot.d/zz-bibata-accent" \
       "$HOME_DIR/.config/hypr/bibata-accent.lua" \
       "$HOME_DIR/.config/environment.d/99-bibata-accent.conf" \
       "$HOME_DIR/.config/xsettingsd/xsettingsd.conf" \
