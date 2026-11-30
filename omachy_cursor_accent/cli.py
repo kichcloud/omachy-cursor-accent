@@ -33,7 +33,7 @@ from .session import (
     unquote,
 )
 from .source import cursor_plan, ensure_source
-from .state import acquire_lock, install_theme, read_state, write_state
+from .state import acquire_lock, install_theme, read_state, theme_is_valid, write_state
 
 def build(theme_slug: str = "", *, force: bool = False, config: dict | None = None) -> None:
     config = config or load_config()
@@ -43,7 +43,12 @@ def build(theme_slug: str = "", *, force: bool = False, config: dict | None = No
     state = read_state()
     # Alternate the public theme name so GSettings and X11 apps see a change.
     theme_name = next_theme_name(state)
-    if not force and state.get("signature") == digest and ICON_DIR.is_dir():
+    if (
+        not force
+        and state.get("signature") == digest
+        and ICON_DIR.is_dir()
+        and theme_is_valid()
+    ):
         log(f"nothing to rebuild (signature {digest})")
         return
 
@@ -121,7 +126,11 @@ def main(argv: list[str] | None = None) -> int:
             colors = theme_colors()
             current = full_palette(colors, config)
             cached = read_state()
-            if cached.get("signature") == signature(colors, current, config) and ICON_DIR.is_dir():
+            if (
+                cached.get("signature") == signature(colors, current, config)
+                and ICON_DIR.is_dir()
+                and theme_is_valid()
+            ):
                 if cached.get("size") == config["size"]:
                     return 0
                 # Only the live size changed: publish it without re-rendering.
@@ -129,7 +138,12 @@ def main(argv: list[str] | None = None) -> int:
 
         # `--refresh` is the escape hatch for caches that ignore GSettings:
         # flip A/B and re-apply the very same theme files.
-        if args.refresh and ICON_DIR.is_dir() and (skip_build or not args.if_changed):
+        if (
+            args.refresh
+            and ICON_DIR.is_dir()
+            and theme_is_valid()
+            and (skip_build or not args.if_changed)
+        ):
             skip_build = True
 
         lock = acquire_lock()

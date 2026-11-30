@@ -66,7 +66,14 @@ from .session import (
     unquote,
 )
 from .source import cursor_plan, ensure_source, recolor_svg, sample_frames
-from .state import acquire_lock, exchange_dirs, install_theme, read_state, write_state
+from .state import (
+    acquire_lock,
+    exchange_dirs,
+    install_theme,
+    read_state,
+    theme_is_valid,
+    write_state,
+)
 
 __all__ = [
     "BIBATA_SHA256", "BIBATA_URL", "BIBATA_VERSION", "CONFIG_PATH",
@@ -82,7 +89,8 @@ __all__ = [
     "write_xcursor", "apply_live", "cursor_visibility", "ensure_xsettings",
     "gsettings_get", "original_cursor_visibility", "unquote", "cursor_plan",
     "ensure_source", "recolor_svg", "sample_frames", "acquire_lock",
-    "exchange_dirs", "install_theme", "read_state", "write_state", "build",
+    "exchange_dirs", "install_theme", "read_state", "theme_is_valid",
+    "write_state", "build",
     "main", "cli", "common", "config", "hyprcursor", "raster", "session",
     "source", "state",
 ]

@@ -16,7 +16,27 @@ from .common import (
     STATE_PATH,
     THEME_ALIASES,
     THEME_NAME,
+    XCURSOR_MAGIC,
 )
+
+def theme_is_valid() -> bool:
+    """Detect a theme whose files were zeroed by an unclean shutdown.
+
+    A state.json signature can still match after a crash truncated the
+    generated files, so callers must check the actual Xcursor payload too.
+    """
+    try:
+        index = ICON_DIR / "index.theme"
+        cursor = ICON_DIR / "cursors" / "left_ptr"
+        if not index.is_file() or index.stat().st_size == 0:
+            return False
+        if not cursor.is_file() or cursor.stat().st_size < 16:
+            return False
+        with cursor.open("rb") as handle:
+            return handle.read(4) == XCURSOR_MAGIC
+    except OSError:
+        return False
+
 
 def write_state(state: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)

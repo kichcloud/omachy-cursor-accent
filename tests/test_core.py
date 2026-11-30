@@ -434,6 +434,24 @@ class SessionTests(unittest.TestCase):
             self.assertNotIn("omarchy_bibata_accent_listening", lua_text)
 
 
+class ThemeIntegrityTests(unittest.TestCase):
+    def test_theme_is_valid_rejects_zeroed_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cursors").mkdir()
+            (root / "index.theme").write_text("[Icon Theme]\nName=test\n", encoding="utf-8")
+            cursor = root / "cursors" / "left_ptr"
+            cursor.write_bytes(b"")
+            original = ba.state.ICON_DIR
+            ba.state.ICON_DIR = root
+            try:
+                self.assertFalse(ba.theme_is_valid())
+                cursor.write_bytes(ba.XCURSOR_MAGIC + bytes(12))
+                self.assertTrue(ba.theme_is_valid())
+            finally:
+                ba.state.ICON_DIR = original
+
+
 class PinnedFixTests(unittest.TestCase):
     """Guard the Steam XSETTINGS fix against accidental removal.
 
