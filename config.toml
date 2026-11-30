@@ -30,6 +30,7 @@ shadow = "darker_background"
 # Point this at a local checkout of Bibata_Cursor if you are offline.
 source_dir = ""
 
-# Build ~/.local/share/icons/Bibata-Accent/hyprcursors as well. Needs
-# hyprcursor-util; when it is missing the plugin falls back to Xcursor.
+# Build ~/.local/share/icons/Bibata-Accent/hyprcursors as well. Disabled by
+# default: a broken .hlc can crash Hyprland at boot, while Xcursor works
+# everywhere. Enable only if you know your hyprcursor-util output is valid.
 hyprcursor = false
